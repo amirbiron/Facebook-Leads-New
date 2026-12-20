@@ -35,6 +35,22 @@ _MODEL_REQUEST_PARAMS: dict[str, dict] = {
     "gpt-6.2-sol": {"reasoning_effort": "low"},
 }
 
+# תקציב הניסיון החוזר כשתשובה נקטעה במגבלת max_completion_tokens. טוקני ה-reasoning
+# נספרים באותה מגבלה, ופוסט שנקטע פעם אחת ייקטע שוב באותו תקציב. המספר הוא ההמלצה
+# של OpenAI: "OpenAI recommends reserving at least 25,000 tokens for reasoning and
+# outputs when you start experimenting with these models."
+# מקור: https://developers.openai.com/api/docs/guides/reasoning.md ("Allocating space for reasoning")
+# התקציב הרגיל נשאר צר (1,024 / 2,500): העלות היא לפי מה שנוצר בפועל, אבל המגבלה
+# הצרה חוסמת ריצה שיצאה משליטה. התקציב הגדול נפתח רק לתשובה שבאמת צריכה אותו.
+_TRUNCATION_RETRY_MAX_TOKENS = 25_000
+
+
+class ClassificationIncomplete(Exception):
+    """התשובה נקטעה במגבלת הטוקנים גם אחרי הניסיון החוזר בתקציב הגדול.
+
+    זה כישלון ולא הכרעה: אסור לפרש תשובה קטועה כ"לא רלוונטי" (באג #25).
+    """
+
 # מודל פעיל — כל תהליך מתחיל מהראשון ברשימה. מעבר למודל גיבוי נשמר בזיכרון
 # בלבד ולא ב-DB: מודל גיבוי שמור היה גובר על שינוי מכוון של _MODEL_PRIORITY
 # בקוד, ושגיאה חולפת הייתה מורידה מודל לצמיתות (באג #21).
@@ -120,14 +136,19 @@ def _build_batch_system_prompt() -> str:
 
 def _chat_completion(system: str, user: str, max_tokens: int,
                      call_type: str = "single") -> str:
-    """קריאת Chat Completion עם auto-fallback למודל הבא אם הנוכחי deprecated."""
+    """קריאת Chat Completion עם auto-fallback למודל הבא אם הנוכחי deprecated.
+
+    תשובה שנקטעה במגבלת הטוקנים נשלחת שוב, פעם אחת, עם
+    _TRUNCATION_RETRY_MAX_TOKENS. אם גם היא נקטעה — זורק ClassificationIncomplete.
+    """
     model = _get_active_model()
     tried: set[str] = set()
+    budget = max_tokens
     while True:
         try:
             response = client.chat.completions.create(
                 model=model,
-                max_completion_tokens=max_tokens,
+                max_completion_tokens=budget,
                 messages=[
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
@@ -141,13 +162,21 @@ def _chat_completion(system: str, user: str, max_tokens: int,
             choice = response.choices[0]
             if getattr(choice, "finish_reason", None) == "length":
                 # טוקני ה-reasoning נספרים בתוך max_completion_tokens, והמגבלה
-                # יכולה להיגמר לפני שנכתבה תשובה גלויה. הקורא רואה רק תשובה
-                # ריקה או JSON קטוע, ובלי השורה הזו הלוג מאשים את ה-API.
+                # יכולה להיגמר לפני שנכתבה תשובה גלויה. תשובה ריקה או JSON קטוע
+                # אינם הכרעה, ולכן לא מחזירים אותם לקורא.
                 # מקור: https://developers.openai.com/api/docs/guides/token-counting.md
-                log.warning(
-                    f"תשובת {model} נקטעה במגבלת {max_tokens} טוקנים "
-                    f"(reasoning: {_reasoning_tokens(response)}) — "
-                    f"התשובה ריקה או קטועה ({call_type})"
+                reasoning = _reasoning_tokens(response)
+                if budget < _TRUNCATION_RETRY_MAX_TOKENS:
+                    log.warning(
+                        f"תשובת {model} נקטעה במגבלת {budget} טוקנים "
+                        f"(reasoning: {reasoning}) — מנסה שוב עם "
+                        f"{_TRUNCATION_RETRY_MAX_TOKENS} ({call_type})"
+                    )
+                    budget = _TRUNCATION_RETRY_MAX_TOKENS
+                    continue
+                raise ClassificationIncomplete(
+                    f"תשובת {model} נקטעה במגבלת {budget} טוקנים גם בניסיון החוזר "
+                    f"(reasoning: {reasoning}, {call_type})"
                 )
             return choice.message.content or ""
         except openai.APIError as e:
@@ -191,7 +220,25 @@ def _track_usage(response, model: str, call_type: str):
         log.warning(f"שגיאה בשמירת נתוני שימוש: {e}")
 
 
+def _failed_result(reason: str) -> dict:
+    """תוצאה של סיווג שנכשל — לא הכרעה.
+
+    "failed": True אומר לקורא שהמודל לא ענה, ולא שענה "לא". run_cycle שולח פוסט
+    כזה לטלגרם לבדיקה ידנית במקום לזרוק אותו: הפוסט כבר סומן כנראה לפני
+    הסיווג, ולכן "לא רלוונטי" כאן פירושו ליד שאובד לתמיד (באג #25).
+    "relevant" נשאר False, כדי שקורא שבודק רק אותו לעולם לא ישלח כישלון כליד.
+    """
+    return {"relevant": False, "reason": reason, "failed": True}
+
+
 def classify_post(content: str, group_name: str) -> dict:
+    """מסווג פוסט אחד. לא זורק.
+
+    מחזיר {"relevant", "reason", "failed"}. "failed": True — הסיווג נכשל
+    (שגיאת API, JSON שבור, תשובה ריקה או קטועה), והתוצאה אינה הכרעה.
+    חסרים קריטריוני סיווג — לא נחשב כישלון: זה מצב הגדרה, לא תקלה, וסימון
+    כישלון היה שולח כל פוסט לטלגרם בכל סבב עד שהקריטריונים יוגדרו.
+    """
     if not _get_classification_criteria():
         log.error("לא הוגדרו קריטריוני סיווג (CLASSIFICATION_CRITERIA / פאנל) — מדלג על סיווג")
         return {"relevant": False, "reason": "לא הוגדרו קריטריוני סיווג"}
@@ -208,21 +255,24 @@ def classify_post(content: str, group_name: str) -> dict:
 
         if not raw_text.strip():
             log.warning("API החזיר תשובה ריקה")
-            return {"relevant": False, "reason": "תשובה ריקה מ-API"}
+            return _failed_result("תשובה ריקה מ-API")
 
         result = _normalize_result(_parse_json_response(raw_text))
         log.debug(f"תוצאה: relevant={result.get('relevant')} reason={result.get('reason', '')}")
         return result
     except json.JSONDecodeError as e:
         log.error(f"שגיאה בפירוש JSON: {e} | תשובה: {raw_text[:300]}")
-        return {"relevant": False, "reason": "שגיאה בפירוש תשובה"}
+        return _failed_result("שגיאה בפירוש תשובה")
+    except ClassificationIncomplete as e:
+        log.error(f"הסיווג נכשל: {e}")
+        return _failed_result("התשובה נקטעה במגבלת הטוקנים")
     except openai.APIError as e:
         status = getattr(e, "status_code", "?")
         log.error(f"שגיאת API: {status} {e}")
-        return {"relevant": False, "reason": f"שגיאת API: {status}"}
+        return _failed_result(f"שגיאת API: {status}")
     except Exception as e:
-        log.error(f"שגיאה בסיווג: {e}", exc_info=True)
-        return {"relevant": False, "reason": "שגיאה בסיווג"}
+        log.error(f"שגיאה בסיווג: {type(e).__name__}: {e}", exc_info=True)
+        return _failed_result("שגיאה בסיווג")
 
 
 def _parse_json_response(raw_text: str):
@@ -248,7 +298,8 @@ def _normalize_result(result) -> dict:
     if not isinstance(result, dict):
         raise TypeError(f"תוצאת סיווג אינה אובייקט: {type(result).__name__}")
     reason = result.get("reason")
-    return {**result, "reason": "" if reason is None else str(reason)}
+    # "failed" נקבע כאן ולא מגיע מה-AI: מפתח כזה בתשובת המודל נדרס.
+    return {**result, "reason": "" if reason is None else str(reason), "failed": False}
 
 
 def classify_batch(posts: list[dict], batch_size: int = 5) -> list[dict]:
@@ -259,7 +310,8 @@ def classify_batch(posts: list[dict], batch_size: int = 5) -> list[dict]:
         batch_size: כמה פוסטים לשלוח בכל בקשה (ברירת מחדל: 5).
 
     Returns:
-        רשימה באותו סדר, כל איבר {'relevant': bool, 'reason': str}.
+        רשימה באותו סדר, כל איבר {'relevant': bool, 'reason': str, 'failed': bool}.
+        'failed': True — הסיווג של הפוסט נכשל גם בבאצ' וגם בסיווג הבודד (ראו classify_post).
     """
     if not posts:
         return []
@@ -328,13 +380,17 @@ def classify_batch(posts: list[dict], batch_size: int = 5) -> list[dict]:
             log.error(f"שגיאה בפירוש JSON בבאצ': {e} — fallback לסיווג בודד")
             for post in batch:
                 all_results.append(classify_post(post["content"], post["group"]))
+        except ClassificationIncomplete as e:
+            log.error(f"{e} — fallback לסיווג בודד")
+            for post in batch:
+                all_results.append(classify_post(post["content"], post["group"]))
         except openai.APIError as e:
             status = getattr(e, "status_code", "?")
             log.error(f"שגיאת API בבאצ': {status} {e} — fallback לסיווג בודד")
             for post in batch:
                 all_results.append(classify_post(post["content"], post["group"]))
         except Exception as e:
-            log.error(f"שגיאה בסיווג באצ': {e} — fallback לסיווג בודד", exc_info=True)
+            log.error(f"שגיאה בסיווג באצ': {type(e).__name__}: {e} — fallback לסיווג בודד", exc_info=True)
             for post in batch:
                 all_results.append(classify_post(post["content"], post["group"]))
 
