@@ -588,8 +588,15 @@ def get_config_encrypted(key: str, default=None):
 
 # ── API Usage Tracking ────────────────────────────────────────
 
-# עלויות לכל 1M טוקנים (USD) — לפי מחירון OpenAI
+# עלויות לכל 1M טוקנים (USD) — לפי מחירון OpenAI.
+# טוקני reasoning מחויבים כטוקני פלט ונכללים ב-completion_tokens.
+# gpt-6.2-sol: https://developers.openai.com/api/docs/models/gpt-6.2-sol.md
+# gpt-6-luna:  https://developers.openai.com/api/docs/models/gpt-6-luna.md
+# שלושת מודלי ה-4 כבר לא ב-_MODEL_PRIORITY ונסגרים ב-14.1.2027. העלות מחושבת
+# פעם אחת בשמירה, ולכן הרשומות שלהם כבר לא משפיעות על כלום.
 _MODEL_COSTS = {
+    "gpt-6.2-sol":   {"input": 2.00, "output": 10.00},
+    "gpt-6-luna":    {"input": 0.10, "output": 0.50},
     "gpt-4.1":       {"input": 2.00, "output": 8.00},
     "gpt-4.1-mini":  {"input": 0.40, "output": 1.60},
     "gpt-4o-mini":   {"input": 0.15, "output": 0.60},

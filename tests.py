@@ -1607,7 +1607,7 @@ class TestModelFallback:
         import openai
         import classifier
 
-        classifier._active_model = "gpt-4.1-mini"
+        classifier._active_model = classifier._MODEL_PRIORITY[0]
         ok_response = self._make_mock_response(
             '{"relevant": true, "reason": "ליד"}'
         )
@@ -1621,7 +1621,7 @@ class TestModelFallback:
         ]
         result = classifier.classify_post("צריך מפתח", "קבוצה")
         assert result["relevant"] is True
-        assert classifier._active_model == "gpt-4o-mini"
+        assert classifier._active_model == classifier._MODEL_PRIORITY[1]
 
     @patch("classifier.client")
     def test_all_models_exhausted(self, mock_client):
@@ -1629,7 +1629,7 @@ class TestModelFallback:
         import openai
         import classifier
 
-        classifier._active_model = "gpt-4o-mini"  # אחרון ברשימה
+        classifier._active_model = classifier._MODEL_PRIORITY[-1]  # אחרון ברשימה
         mock_client.chat.completions.create.side_effect = openai.NotFoundError(
             message="model not found",
             response=MagicMock(status_code=404, headers={}),
@@ -1642,20 +1642,22 @@ class TestModelFallback:
     def test_rotate_model_returns_next(self):
         import classifier
 
-        next_m = classifier._rotate_model("gpt-4.1-mini")
-        assert next_m == "gpt-4o-mini"
+        next_m = classifier._rotate_model(classifier._MODEL_PRIORITY[0])
+        assert next_m == classifier._MODEL_PRIORITY[1]
 
-    def test_primary_falls_back_to_mini(self):
-        """אם gpt-4.1 יוסר מה-API — הגיבוי הוא gpt-4.1-mini, המודל הראשי הקודם."""
+    def test_primary_is_sol_and_falls_back_to_luna(self):
+        """המודל הראשי הוא gpt-6.2-sol, והגיבוי gpt-6-luna — החלטת מוצר.
+        gpt-6-luna הוא המחליף ש-OpenAI ממליצה עליו לשלושת מודלי ה-4 שנסגרים."""
         import classifier
 
-        assert classifier._rotate_model("gpt-4.1") == "gpt-4.1-mini"
+        assert classifier._MODEL_PRIORITY[0] == "gpt-6.2-sol"
+        assert classifier._rotate_model("gpt-6.2-sol") == "gpt-6-luna"
 
     def test_rotate_model_last_wraps_around(self):
         """כשהמודל האחרון ברשימה נכשל, עוטף מסביב לראשון."""
         import classifier
 
-        result = classifier._rotate_model("gpt-4o-mini")
+        result = classifier._rotate_model(classifier._MODEL_PRIORITY[-1])
         assert result == classifier._MODEL_PRIORITY[0]
 
     def test_starts_from_first_in_priority(self, tmp_db):
@@ -1706,6 +1708,94 @@ class TestModelFallback:
             body={},
         )
         assert classifier._is_model_deprecated_error(err) is False
+
+    def test_every_priority_model_has_request_params(self):
+        """כל מודל ב-_MODEL_PRIORITY חייב רשומה מפורשת ב-_MODEL_REQUEST_PARAMS, גם ריקה.
+        מודל שנוסף לרשימה בלי החלטה על הפרמטרים שלו נשלח בשקט עם ברירת המחדל של
+        OpenAI — ב-gpt-6.2-sol זה medium, כלומר יותר reasoning ויותר עלות."""
+        import classifier
+
+        missing = [m for m in classifier._MODEL_PRIORITY
+                   if m not in classifier._MODEL_REQUEST_PARAMS]
+        assert not missing, f"מודלים בלי רשומה ב-_MODEL_REQUEST_PARAMS: {missing}"
+
+    @patch("classifier.client")
+    def test_request_sends_low_reasoning_effort(self, mock_client):
+        """הקריאה ל-API נושאת את reasoning_effort של המודל הפעיל — low (החלטת מוצר)."""
+        import classifier
+
+        mock_client.chat.completions.create.return_value = self._make_mock_response(
+            '{"relevant": true, "reason": "ליד"}'
+        )
+        classifier.classify_post("מחפש שיפוצניק", "קבוצה")
+        kwargs = mock_client.chat.completions.create.call_args.kwargs
+        assert kwargs["model"] == "gpt-6.2-sol"
+        assert kwargs["reasoning_effort"] == "low"
+
+    @patch("classifier.client")
+    def test_fallback_request_uses_fallback_model_params(self, mock_client):
+        """אחרי מעבר לגיבוי, הבקשה נושאת את הפרמטרים של מודל הגיבוי בלבד.
+        מודל בלי reasoning דוחה reasoning_effort ב-400 (נמדד מול ה-API), ופרמטר
+        שנשאר מהמודל הראשי היה מפיל כל סיווג אחרי המעבר. מודלים מדומים, כדי
+        שהטסט יבדוק את המנגנון ולא את הרשימה הנוכחית."""
+        import openai
+        import classifier
+
+        with patch.object(classifier, "_MODEL_PRIORITY", ["reasoning-model", "plain-model"]), \
+             patch.object(classifier, "_MODEL_REQUEST_PARAMS",
+                          {"reasoning-model": {"reasoning_effort": "low"}, "plain-model": {}}):
+            mock_client.chat.completions.create.side_effect = [
+                openai.NotFoundError(
+                    message="model not found",
+                    response=MagicMock(status_code=404, headers={}),
+                    body={"error": {"message": "model not found"}},
+                ),
+                self._make_mock_response('{"relevant": true, "reason": "ליד"}'),
+            ]
+            result = classifier.classify_post("מחפש שיפוצניק", "קבוצה")
+
+        first, second = mock_client.chat.completions.create.call_args_list
+        assert first.kwargs["model"] == "reasoning-model"
+        assert first.kwargs["reasoning_effort"] == "low"
+        assert second.kwargs["model"] == "plain-model"
+        assert "reasoning_effort" not in second.kwargs
+        assert result["relevant"] is True
+
+    @patch("classifier.client")
+    def test_length_cutoff_is_logged_with_reasoning_tokens(self, mock_client, tmp_db, caplog):
+        """תשובה שנקטעה במגבלת הטוקנים נרשמת בלוג ככזו, עם מספר טוקני ה-reasoning.
+        ה-reasoning נספר בתוך max_completion_tokens ויכול לגמור אותו לפני כל
+        פלט גלוי — בלי השורה הזו הלוג מראה רק "תשובה ריקה מ-API"."""
+        import logging
+        import classifier
+
+        caplog.set_level(logging.WARNING)
+        usage = SimpleNamespace(
+            prompt_tokens=200, completion_tokens=1024, total_tokens=1224,
+            completion_tokens_details=SimpleNamespace(reasoning_tokens=1024),
+        )
+        choice = SimpleNamespace(message=SimpleNamespace(content=""), finish_reason="length")
+        mock_client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[choice], usage=usage)
+
+        result = classifier.classify_post("פוסט", "קבוצה")
+
+        assert result["relevant"] is False
+        assert "נקטעה במגבלת 1024 טוקנים" in caplog.text
+        assert "reasoning: 1024" in caplog.text
+
+    @patch("classifier.client")
+    def test_normal_stop_logs_no_cutoff(self, mock_client, caplog):
+        """תשובה רגילה (finish_reason=stop) לא מייצרת אזהרת קטיעה."""
+        import logging
+        import classifier
+
+        caplog.set_level(logging.WARNING)
+        mock_client.chat.completions.create.return_value = self._make_mock_response(
+            '{"relevant": true, "reason": "ליד"}'
+        )
+        classifier.classify_post("פוסט", "קבוצה")
+        assert "נקטעה" not in caplog.text
 
 
 # ──────────────────────────────────────────────────────────────
@@ -3612,6 +3702,16 @@ from database import (
 
 class TestEstimateCost:
     """בדיקות חישוב עלות לפי מודל וטוקנים."""
+
+    def test_gpt6_2_sol_cost(self):
+        """עלות gpt-6.2-sol: $2/1M input, $10/1M output (דף המודל ב-developers.openai.com)."""
+        cost = _estimate_cost("gpt-6.2-sol", 1_000_000, 1_000_000)
+        assert abs(cost - 12.0) < 0.001
+
+    def test_gpt6_luna_cost(self):
+        """עלות gpt-6-luna: $0.10/1M input, $0.50/1M output (דף המודל ב-developers.openai.com)."""
+        cost = _estimate_cost("gpt-6-luna", 1_000_000, 1_000_000)
+        assert abs(cost - 0.6) < 0.001
 
     def test_gpt4_1_cost(self):
         """עלות gpt-4.1: $2.00/1M input, $8.00/1M output — פי 5 מ-gpt-4.1-mini."""
