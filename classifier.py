@@ -220,6 +220,10 @@ def _track_usage(response, model: str, call_type: str):
         log.warning(f"שגיאה בשמירת נתוני שימוש: {e}")
 
 
+# חסרים קריטריוני סיווג: מצב הגדרה ולא כישלון, ולכן "failed": False (ראו classify_post).
+_NO_CRITERIA_RESULT = {"relevant": False, "reason": "לא הוגדרו קריטריוני סיווג", "failed": False}
+
+
 def _failed_result(reason: str) -> dict:
     """תוצאה של סיווג שנכשל — לא הכרעה.
 
@@ -234,14 +238,15 @@ def _failed_result(reason: str) -> dict:
 def classify_post(content: str, group_name: str) -> dict:
     """מסווג פוסט אחד. לא זורק.
 
-    מחזיר {"relevant", "reason", "failed"}. "failed": True — הסיווג נכשל
-    (שגיאת API, JSON שבור, תשובה ריקה או קטועה), והתוצאה אינה הכרעה.
-    חסרים קריטריוני סיווג — לא נחשב כישלון: זה מצב הגדרה, לא תקלה, וסימון
+    תמיד מחזיר {"relevant", "reason", "failed"}, בכל מסלול. "failed": True —
+    הסיווג נכשל (שגיאת API, JSON שבור, תשובה ריקה או קטועה, הכרעה בלי
+    relevant בוליאני), והתוצאה אינה הכרעה.
+    חסרים קריטריוני סיווג — "failed": False: זה מצב הגדרה, לא תקלה, וסימון
     כישלון היה שולח כל פוסט לטלגרם בכל סבב עד שהקריטריונים יוגדרו.
     """
     if not _get_classification_criteria():
         log.error("לא הוגדרו קריטריוני סיווג (CLASSIFICATION_CRITERIA / פאנל) — מדלג על סיווג")
-        return {"relevant": False, "reason": "לא הוגדרו קריטריוני סיווג"}
+        return _NO_CRITERIA_RESULT.copy()
     try:
         log.debug(f"שולח לסיווג: {content[:80]}...")
         raw_text = _chat_completion(
@@ -284,7 +289,7 @@ def _parse_json_response(raw_text: str):
 
 
 def _normalize_result(result) -> dict:
-    """מבטיח שתוצאת סיווג היא dict ושה-reason שלה מחרוזת.
+    """מבטיח שתוצאת סיווג היא dict, ש-relevant שלה בוליאני ושה-reason שלה מחרוזת.
 
     כאן תשובת ה-AI נכנסת למערכת, ולכן זה המקום לאכוף את החוזה. ה-AI יכול
     להחזיר "reason": null או מספר. בלי הנרמול, None הגיע ל-_escape_markdown
@@ -293,10 +298,19 @@ def _normalize_result(result) -> dict:
 
     לא-dict (למשל null במערך) זורק TypeError — ואז הקורא נופל לנתיב השגיאה
     הקיים שלו: classify_batch עובר לסיווג בודד (באג #9), classify_post מחזיר
-    "שגיאה בסיווג". זו אותה התנהגות כמו לפני הפונקציה הזו.
+    תוצאה עם "failed": True.
+
+    relevant שאינו bool (חסר, null, "false" כמחרוזת, 1) זורק TypeError באותו
+    נתיב. בלי הבדיקה, הכרעה פגומה הייתה מסומנת "failed": False ועוקפת את
+    הבדיקה הידנית: relevant חסר נקרא כ"לא" (ליד אבוד), ו-"false" כמחרוזת
+    נקרא כ"כן" (מחרוזת לא ריקה היא truthy), כלומר ליד שגוי (באג #25).
     """
     if not isinstance(result, dict):
         raise TypeError(f"תוצאת סיווג אינה אובייקט: {type(result).__name__}")
+    if not isinstance(result.get("relevant"), bool):
+        raise TypeError(
+            f"relevant בתוצאת הסיווג אינו בוליאני: {type(result.get('relevant')).__name__}"
+        )
     reason = result.get("reason")
     # "failed" נקבע כאן ולא מגיע מה-AI: מפתח כזה בתשובת המודל נדרס.
     return {**result, "reason": "" if reason is None else str(reason), "failed": False}
@@ -317,7 +331,7 @@ def classify_batch(posts: list[dict], batch_size: int = 5) -> list[dict]:
         return []
     if not _get_classification_criteria():
         log.error("לא הוגדרו קריטריוני סיווג (CLASSIFICATION_CRITERIA / פאנל) — מדלג על סיווג")
-        return [{"relevant": False, "reason": "לא הוגדרו קריטריוני סיווג"} for _ in posts]
+        return [_NO_CRITERIA_RESULT.copy() for _ in posts]
 
     all_results: list[dict] = []
 

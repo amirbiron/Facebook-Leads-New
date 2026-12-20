@@ -1836,7 +1836,11 @@ class TestClassificationFailureIsNotAVerdict:
     והכרעה אמיתית — "failed": False.
     """
 
-    def setup_method(self):
+    @pytest.fixture(autouse=True)
+    def _hermetic(self, tmp_db):
+        """DB זמני לכל טסט במחלקה. classify_post קורא קריטריונים מה-DB לפני
+        ברירת המחדל, ו-_track_usage כותב אליו. בלי זה, קריטריונים ב-DB המקומי
+        של מי שמריץ עוקפים את ה-patch, והתוצאה תלויה במכונה ובסדר ההרצה."""
         import classifier
         classifier._active_model = None
 
@@ -1895,6 +1899,40 @@ class TestClassificationFailureIsNotAVerdict:
         assert result["failed"] is False
         assert result["relevant"] is True
 
+    @pytest.mark.parametrize("answer", [
+        '{"reason": "אין relevant"}',
+        '{"relevant": null, "reason": "x"}',
+        '{"relevant": "false", "reason": "מחרוזת"}',
+        '{"relevant": 1, "reason": "מספר"}',
+    ], ids=["missing", "null", "string-false", "int-one"])
+    @patch("classifier.client")
+    def test_verdict_without_boolean_relevant_is_a_failure(self, mock_client, answer):
+        """relevant שאינו bool הוא תשובה פגומה, לא הכרעה. "false" כמחרוזת הוא
+        truthy, ובלי הבדיקה הוא היה נשלח כליד; relevant חסר היה נקרא כ"לא"."""
+        import classifier
+
+        mock_client.chat.completions.create.return_value = self._response(answer)
+        result = classifier.classify_post("מחפש שיפוצניק", "קבוצה")
+        assert result["failed"] is True
+        assert result["relevant"] is False
+
+    @patch("classifier.client")
+    def test_batch_with_one_malformed_verdict_falls_back_to_single(self, mock_client):
+        """אלמנט אחד פגום בבאצ' מעביר את כל הבאצ' לסיווג בודד — בלי תוצאות
+        חלקיות (באג #9) — ושם כל פוסט מקבל הכרעה תקינה."""
+        import classifier
+
+        mock_client.chat.completions.create.side_effect = [
+            self._response('[{"relevant": true, "reason": "ליד"}, {"relevant": "false", "reason": "x"}]'),
+            self._response('{"relevant": true, "reason": "ליד"}'),
+            self._response('{"relevant": false, "reason": "לא"}'),
+        ]
+        posts = [{"content": "פוסט א", "group": "ק"}, {"content": "פוסט ב", "group": "ק"}]
+        results = classifier.classify_batch(posts)
+        assert mock_client.chat.completions.create.call_count == 3
+        assert [r["relevant"] for r in results] == [True, False]
+        assert all(r["failed"] is False for r in results)
+
     @patch("classifier.client")
     def test_batch_failure_marks_every_post_failed(self, mock_client):
         """באצ' שנכשל עובר לסיווג בודד; כשגם הוא נכשל, כל פוסט מסומן — באותו
@@ -1933,8 +1971,8 @@ class TestClassificationFailureIsNotAVerdict:
         with patch.object(classifier, "_CLASSIFICATION_CRITERIA_DEFAULT", ""):
             single = classifier.classify_post("פוסט", "קבוצה")
             batch = classifier.classify_batch([{"content": "פוסט", "group": "ק"}])
-        assert not single.get("failed")
-        assert not batch[0].get("failed")
+        assert single["failed"] is False
+        assert batch[0]["failed"] is False
         mock_client.chat.completions.create.assert_not_called()
 
 
