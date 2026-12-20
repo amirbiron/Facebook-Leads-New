@@ -2521,7 +2521,29 @@ async def run_cycle():
                 [{"content": p["body"], "group": p["group"]} for p in to_classify],
             )
 
+            unclassified_sent = 0
             for post, result in zip(to_classify, results):
+                if result.get("failed"):
+                    # הסיווג נכשל (שגיאת API, תשובה קטועה, JSON שבור) — זו לא
+                    # הכרעה. הפוסט כבר סומן כנראה למעלה, ולכן אם הוא לא יוצג כאן
+                    # הוא לא ייבדק שוב לעולם (באג #25). לא נשמר ב-sent_leads:
+                    # הוא לא ליד מאושר, ושמירה הייתה סופרת אותו בסטטיסטיקת הלידים.
+                    sent_ok = await asyncio.to_thread(
+                        send_lead,
+                        group_name=post["group"],
+                        content=post["content"],
+                        post_url=post["url"],
+                        reason=result.get("reason", ""),
+                        has_real_url=post.get("has_real_url", True),
+                        also_in=post.get("also_in"),
+                        author_url=post.get("author_url", ""),
+                        unclassified=True,
+                    )
+                    if sent_ok:
+                        unclassified_sent += 1
+                    else:
+                        log.warning(f"שליחת פוסט שלא סווג נכשלה — הפוסט אבד (id={post['id'][:20]})")
+                    continue
                 if result.get("relevant"):
                     reason = result.get("reason", "")
                     hot_kw = matches_hot_word(post["body"])
@@ -2548,6 +2570,8 @@ async def run_cycle():
                     _dedup_debug(post["id"], post["content"], post.get("_content_hash", ""), "ai_classified")
                 else:
                     log.debug(f"לא רלוונטי: {result.get('reason', '')}")
+            if unclassified_sent:
+                log.warning(f"{unclassified_sent} פוסטים לא סווגו ונשלחו לטלגרם לבדיקה ידנית")
 
         _finish_scan_progress(leads_found)
     except Exception as e:

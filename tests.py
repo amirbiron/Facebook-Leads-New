@@ -1360,7 +1360,7 @@ class TestClassifyPost:
         mock_client.chat.completions.create.return_value = self._make_mock_response(
             '{"relevant": true, "reason": null}'
         )
-        assert classify_post("מחפש מפתח", "קבוצה") == {"relevant": True, "reason": ""}
+        assert classify_post("מחפש מפתח", "קבוצה") == {"relevant": True, "reason": "", "failed": False}
 
     @patch("classifier.client")
     def test_not_relevant_post(self, mock_client):
@@ -1557,8 +1557,8 @@ class TestClassifyBatch:
         )
         results = classify_batch([{"content": "א", "group": "ק"},
                                   {"content": "ב", "group": "ק"}])
-        assert results[0] == {"relevant": True, "reason": ""}
-        assert results[1] == {"relevant": True, "reason": "5"}
+        assert results[0] == {"relevant": True, "reason": "", "failed": False}
+        assert results[1] == {"relevant": True, "reason": "5", "failed": False}
 
     @patch("classifier.client")
     def test_batch_fallback_on_null_element(self, mock_client):
@@ -1607,7 +1607,7 @@ class TestModelFallback:
         import openai
         import classifier
 
-        classifier._active_model = "gpt-4.1-mini"
+        classifier._active_model = classifier._MODEL_PRIORITY[0]
         ok_response = self._make_mock_response(
             '{"relevant": true, "reason": "ליד"}'
         )
@@ -1621,7 +1621,7 @@ class TestModelFallback:
         ]
         result = classifier.classify_post("צריך מפתח", "קבוצה")
         assert result["relevant"] is True
-        assert classifier._active_model == "gpt-4o-mini"
+        assert classifier._active_model == classifier._MODEL_PRIORITY[1]
 
     @patch("classifier.client")
     def test_all_models_exhausted(self, mock_client):
@@ -1629,7 +1629,7 @@ class TestModelFallback:
         import openai
         import classifier
 
-        classifier._active_model = "gpt-4o-mini"  # אחרון ברשימה
+        classifier._active_model = classifier._MODEL_PRIORITY[-1]  # אחרון ברשימה
         mock_client.chat.completions.create.side_effect = openai.NotFoundError(
             message="model not found",
             response=MagicMock(status_code=404, headers={}),
@@ -1642,20 +1642,22 @@ class TestModelFallback:
     def test_rotate_model_returns_next(self):
         import classifier
 
-        next_m = classifier._rotate_model("gpt-4.1-mini")
-        assert next_m == "gpt-4o-mini"
+        next_m = classifier._rotate_model(classifier._MODEL_PRIORITY[0])
+        assert next_m == classifier._MODEL_PRIORITY[1]
 
-    def test_primary_falls_back_to_mini(self):
-        """אם gpt-4.1 יוסר מה-API — הגיבוי הוא gpt-4.1-mini, המודל הראשי הקודם."""
+    def test_primary_is_luna_and_falls_back_to_sol(self):
+        """המודל הראשי הוא gpt-6-luna, והגיבוי gpt-6.2-sol — החלטת מוצר.
+        gpt-6-luna הוא המחליף ש-OpenAI ממליצה עליו לשלושת מודלי ה-4 שנסגרים."""
         import classifier
 
-        assert classifier._rotate_model("gpt-4.1") == "gpt-4.1-mini"
+        assert classifier._MODEL_PRIORITY[0] == "gpt-6-luna"
+        assert classifier._rotate_model("gpt-6-luna") == "gpt-6.2-sol"
 
     def test_rotate_model_last_wraps_around(self):
         """כשהמודל האחרון ברשימה נכשל, עוטף מסביב לראשון."""
         import classifier
 
-        result = classifier._rotate_model("gpt-4o-mini")
+        result = classifier._rotate_model(classifier._MODEL_PRIORITY[-1])
         assert result == classifier._MODEL_PRIORITY[0]
 
     def test_starts_from_first_in_priority(self, tmp_db):
@@ -1706,6 +1708,272 @@ class TestModelFallback:
             body={},
         )
         assert classifier._is_model_deprecated_error(err) is False
+
+    def test_every_priority_model_has_request_params(self):
+        """כל מודל ב-_MODEL_PRIORITY חייב רשומה מפורשת ב-_MODEL_REQUEST_PARAMS, גם ריקה.
+        מודל שנוסף לרשימה בלי החלטה על הפרמטרים שלו נשלח בשקט עם ברירת המחדל של
+        OpenAI — ב-gpt-6-luna וב-gpt-6.2-sol זה medium, כלומר יותר reasoning ויותר עלות."""
+        import classifier
+
+        missing = [m for m in classifier._MODEL_PRIORITY
+                   if m not in classifier._MODEL_REQUEST_PARAMS]
+        assert not missing, f"מודלים בלי רשומה ב-_MODEL_REQUEST_PARAMS: {missing}"
+
+    @patch("classifier.client")
+    def test_request_sends_low_reasoning_effort(self, mock_client):
+        """הקריאה ל-API נושאת את reasoning_effort של המודל הפעיל — low (החלטת מוצר)."""
+        import classifier
+
+        mock_client.chat.completions.create.return_value = self._make_mock_response(
+            '{"relevant": true, "reason": "ליד"}'
+        )
+        classifier.classify_post("מחפש שיפוצניק", "קבוצה")
+        kwargs = mock_client.chat.completions.create.call_args.kwargs
+        assert kwargs["model"] == "gpt-6-luna"
+        assert kwargs["reasoning_effort"] == "low"
+
+    @patch("classifier.client")
+    def test_fallback_request_uses_fallback_model_params(self, mock_client):
+        """אחרי מעבר לגיבוי, הבקשה נושאת את הפרמטרים של מודל הגיבוי בלבד.
+        מודל בלי reasoning דוחה reasoning_effort ב-400 (נמדד מול ה-API), ופרמטר
+        שנשאר מהמודל הראשי היה מפיל כל סיווג אחרי המעבר. מודלים מדומים, כדי
+        שהטסט יבדוק את המנגנון ולא את הרשימה הנוכחית."""
+        import openai
+        import classifier
+
+        with patch.object(classifier, "_MODEL_PRIORITY", ["reasoning-model", "plain-model"]), \
+             patch.object(classifier, "_MODEL_REQUEST_PARAMS",
+                          {"reasoning-model": {"reasoning_effort": "low"}, "plain-model": {}}):
+            mock_client.chat.completions.create.side_effect = [
+                openai.NotFoundError(
+                    message="model not found",
+                    response=MagicMock(status_code=404, headers={}),
+                    body={"error": {"message": "model not found"}},
+                ),
+                self._make_mock_response('{"relevant": true, "reason": "ליד"}'),
+            ]
+            result = classifier.classify_post("מחפש שיפוצניק", "קבוצה")
+
+        first, second = mock_client.chat.completions.create.call_args_list
+        assert first.kwargs["model"] == "reasoning-model"
+        assert first.kwargs["reasoning_effort"] == "low"
+        assert second.kwargs["model"] == "plain-model"
+        assert "reasoning_effort" not in second.kwargs
+        assert result["relevant"] is True
+
+    def _truncated(self, reasoning=1024):
+        usage = SimpleNamespace(
+            prompt_tokens=200, completion_tokens=reasoning, total_tokens=200 + reasoning,
+            completion_tokens_details=SimpleNamespace(reasoning_tokens=reasoning),
+        )
+        choice = SimpleNamespace(message=SimpleNamespace(content=""), finish_reason="length")
+        return SimpleNamespace(choices=[choice], usage=usage)
+
+    @patch("classifier.client")
+    def test_truncated_answer_is_retried_with_larger_budget(self, mock_client, tmp_db, caplog):
+        """תשובה שנקטעה נשלחת שוב בתקציב הגדול, וההכרעה של הניסיון החוזר נכנסת.
+        טוקני ה-reasoning נספרים בתוך max_completion_tokens ויכולים לגמור אותו
+        לפני כל פלט גלוי — ופוסט שנקטע פעם אחת ייקטע שוב באותו תקציב."""
+        import logging
+        import classifier
+
+        caplog.set_level(logging.WARNING)
+        mock_client.chat.completions.create.side_effect = [
+            self._truncated(),
+            self._make_mock_response('{"relevant": true, "reason": "ליד"}'),
+        ]
+
+        result = classifier.classify_post("פוסט", "קבוצה")
+
+        first, second = mock_client.chat.completions.create.call_args_list
+        assert first.kwargs["max_completion_tokens"] == 1024
+        assert second.kwargs["max_completion_tokens"] == classifier._TRUNCATION_RETRY_MAX_TOKENS
+        assert result["relevant"] is True and result["failed"] is False
+        assert "נקטעה במגבלת 1024 טוקנים" in caplog.text
+        assert "reasoning: 1024" in caplog.text
+
+    @patch("classifier.client")
+    def test_truncated_twice_is_a_failure_not_a_negative_verdict(self, mock_client, tmp_db):
+        """נקטעה גם בתקציב הגדול — התוצאה מסומנת כישלון, לא "לא רלוונטי" (באג #25).
+        בלי הסימון, run_cycle לא מבדיל בינה לבין הכרעה שלילית, והפוסט — שכבר
+        סומן כנראה — אובד."""
+        import classifier
+
+        mock_client.chat.completions.create.side_effect = [self._truncated(), self._truncated()]
+
+        result = classifier.classify_post("פוסט", "קבוצה")
+
+        assert mock_client.chat.completions.create.call_count == 2
+        assert result["failed"] is True
+        assert result["relevant"] is False
+        assert "נקטעה" in result["reason"]
+
+    @patch("classifier.client")
+    def test_normal_stop_logs_no_cutoff(self, mock_client, caplog):
+        """תשובה רגילה (finish_reason=stop) לא מייצרת אזהרת קטיעה."""
+        import logging
+        import classifier
+
+        caplog.set_level(logging.WARNING)
+        mock_client.chat.completions.create.return_value = self._make_mock_response(
+            '{"relevant": true, "reason": "ליד"}'
+        )
+        classifier.classify_post("פוסט", "קבוצה")
+        assert "נקטעה" not in caplog.text
+
+
+# ──────────────────────────────────────────────────────────────
+# 6d. סיווג שנכשל ≠ "לא רלוונטי" (באג #25)
+# ──────────────────────────────────────────────────────────────
+
+
+@patch("classifier._CLASSIFICATION_CRITERIA_DEFAULT", "פרומפט סיווג לטסטים")
+class TestClassificationFailureIsNotAVerdict:
+    """באג #25 — כל כישלון סיווג חזר כ-relevant=False, בדיוק כמו הכרעה שלילית.
+
+    run_cycle מסמן פוסטים כנראו לפני הסיווג, ולכן פוסט שהסיווג שלו נכשל לא
+    נבדק שוב לעולם: ליד אבוד. כל נתיב כישלון מחזיר עכשיו "failed": True,
+    והכרעה אמיתית — "failed": False.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _hermetic(self, tmp_db):
+        """DB זמני לכל טסט במחלקה. classify_post קורא קריטריונים מה-DB לפני
+        ברירת המחדל, ו-_track_usage כותב אליו. בלי זה, קריטריונים ב-DB המקומי
+        של מי שמריץ עוקפים את ה-patch, והתוצאה תלויה במכונה ובסדר ההרצה."""
+        import classifier
+        classifier._active_model = None
+
+    def _response(self, text):
+        return SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content=text), finish_reason="stop")])
+
+    def _api_error(self, status):
+        import openai
+        return openai.APIStatusError(
+            message=f"error {status}",
+            response=MagicMock(status_code=status, headers={}),
+            body={"error": {"message": f"error {status}"}},
+        )
+
+    @pytest.mark.parametrize("make_outcome", [
+        lambda self: self._api_error(429),
+        lambda self: self._api_error(503),
+        lambda self: RuntimeError("boom"),
+        lambda self: self._response(""),
+        lambda self: self._response("זה לא JSON"),
+    ], ids=["rate-limit", "server-error", "unexpected-exception", "empty", "broken-json"])
+    @patch("classifier.client")
+    def test_every_failure_path_is_marked_failed(self, mock_client, make_outcome):
+        import classifier
+
+        outcome = make_outcome(self)
+        if isinstance(outcome, Exception):
+            mock_client.chat.completions.create.side_effect = outcome
+        else:
+            mock_client.chat.completions.create.return_value = outcome
+
+        result = classifier.classify_post("מחפש שיפוצניק", "קבוצה")
+
+        assert result["failed"] is True
+        assert result["relevant"] is False
+
+    @patch("classifier.client")
+    def test_negative_verdict_is_not_a_failure(self, mock_client):
+        """הכרעה שלילית אמיתית מסומנת failed=False — זה מה שמבדיל "לא" מ"לא ענה"."""
+        import classifier
+
+        mock_client.chat.completions.create.return_value = self._response(
+            '{"relevant": false, "reason": "קבלן מפרסם את עצמו"}')
+        result = classifier.classify_post("אני קבלן שיפוצים", "קבוצה")
+        assert result == {"relevant": False, "reason": "קבלן מפרסם את עצמו", "failed": False}
+
+    @patch("classifier.client")
+    def test_failed_key_from_the_ai_is_overridden(self, mock_client):
+        """"failed" נקבע אצלנו. אם המודל מחזיר מפתח כזה, הוא נדרס."""
+        import classifier
+
+        mock_client.chat.completions.create.return_value = self._response(
+            '{"relevant": true, "reason": "ליד", "failed": true}')
+        result = classifier.classify_post("מחפש שיפוצניק", "קבוצה")
+        assert result["failed"] is False
+        assert result["relevant"] is True
+
+    @pytest.mark.parametrize("answer", [
+        '{"reason": "אין relevant"}',
+        '{"relevant": null, "reason": "x"}',
+        '{"relevant": "false", "reason": "מחרוזת"}',
+        '{"relevant": 1, "reason": "מספר"}',
+    ], ids=["missing", "null", "string-false", "int-one"])
+    @patch("classifier.client")
+    def test_verdict_without_boolean_relevant_is_a_failure(self, mock_client, answer):
+        """relevant שאינו bool הוא תשובה פגומה, לא הכרעה. "false" כמחרוזת הוא
+        truthy, ובלי הבדיקה הוא היה נשלח כליד; relevant חסר היה נקרא כ"לא"."""
+        import classifier
+
+        mock_client.chat.completions.create.return_value = self._response(answer)
+        result = classifier.classify_post("מחפש שיפוצניק", "קבוצה")
+        assert result["failed"] is True
+        assert result["relevant"] is False
+
+    @patch("classifier.client")
+    def test_batch_with_one_malformed_verdict_falls_back_to_single(self, mock_client):
+        """אלמנט אחד פגום בבאצ' מעביר את כל הבאצ' לסיווג בודד — בלי תוצאות
+        חלקיות (באג #9) — ושם כל פוסט מקבל הכרעה תקינה."""
+        import classifier
+
+        mock_client.chat.completions.create.side_effect = [
+            self._response('[{"relevant": true, "reason": "ליד"}, {"relevant": "false", "reason": "x"}]'),
+            self._response('{"relevant": true, "reason": "ליד"}'),
+            self._response('{"relevant": false, "reason": "לא"}'),
+        ]
+        posts = [{"content": "פוסט א", "group": "ק"}, {"content": "פוסט ב", "group": "ק"}]
+        results = classifier.classify_batch(posts)
+        assert mock_client.chat.completions.create.call_count == 3
+        assert [r["relevant"] for r in results] == [True, False]
+        assert all(r["failed"] is False for r in results)
+
+    @patch("classifier.client")
+    def test_batch_failure_marks_every_post_failed(self, mock_client):
+        """באצ' שנכשל עובר לסיווג בודד; כשגם הוא נכשל, כל פוסט מסומן — באותו
+        סדר ובאותו אורך, כדי שה-zip ב-run_cycle יתאים תוצאה לפוסט (באג #9)."""
+        import classifier
+
+        mock_client.chat.completions.create.side_effect = self._api_error(503)
+        posts = [{"content": f"פוסט {i}", "group": "קבוצה"} for i in range(3)]
+        results = classifier.classify_batch(posts)
+        assert len(results) == 3
+        assert all(r["failed"] is True for r in results)
+
+    @patch("classifier.client")
+    def test_truncated_batch_falls_back_to_single_posts(self, mock_client, tmp_db):
+        """באצ' שנקטע גם בתקציב הגדול עובר לסיווג בודד, ושם הוא מצליח."""
+        import classifier
+
+        truncated = SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content='[{"relevant": tr'), finish_reason="length")])
+        mock_client.chat.completions.create.side_effect = [
+            truncated, truncated,
+            self._response('{"relevant": true, "reason": "ליד"}'),
+            self._response('{"relevant": false, "reason": "לא"}'),
+        ]
+        posts = [{"content": "פוסט א", "group": "ק"}, {"content": "פוסט ב", "group": "ק"}]
+        results = classifier.classify_batch(posts)
+        assert [r["relevant"] for r in results] == [True, False]
+        assert all(r["failed"] is False for r in results)
+
+    @patch("classifier.client")
+    def test_missing_criteria_is_not_marked_failed(self, mock_client):
+        """בלי קריטריוני סיווג — מצב הגדרה, לא תקלה. סימון כישלון היה שולח כל
+        פוסט לטלגרם בכל סבב, למשל אצל לקוח חדש לפני שהוגדרו לו קריטריונים."""
+        import classifier
+
+        with patch.object(classifier, "_CLASSIFICATION_CRITERIA_DEFAULT", ""):
+            single = classifier.classify_post("פוסט", "קבוצה")
+            batch = classifier.classify_batch([{"content": "פוסט", "group": "ק"}])
+        assert single["failed"] is False
+        assert batch[0]["failed"] is False
+        mock_client.chat.completions.create.assert_not_called()
 
 
 # ──────────────────────────────────────────────────────────────
@@ -3613,6 +3881,16 @@ from database import (
 class TestEstimateCost:
     """בדיקות חישוב עלות לפי מודל וטוקנים."""
 
+    def test_gpt6_2_sol_cost(self):
+        """עלות gpt-6.2-sol: $2/1M input, $10/1M output (דף המודל ב-developers.openai.com)."""
+        cost = _estimate_cost("gpt-6.2-sol", 1_000_000, 1_000_000)
+        assert abs(cost - 12.0) < 0.001
+
+    def test_gpt6_luna_cost(self):
+        """עלות gpt-6-luna: $0.10/1M input, $0.50/1M output (דף המודל ב-developers.openai.com)."""
+        cost = _estimate_cost("gpt-6-luna", 1_000_000, 1_000_000)
+        assert abs(cost - 0.6) < 0.001
+
     def test_gpt4_1_cost(self):
         """עלות gpt-4.1: $2.00/1M input, $8.00/1M output — פי 5 מ-gpt-4.1-mini."""
         cost = _estimate_cost("gpt-4.1", 1_000_000, 1_000_000)
@@ -5052,6 +5330,136 @@ class TestDecisionsUseBody:
         designer = next(t for t in leads if "מחפש מעצבת לוגו לעסק" in t)
         assert "*למה רלוונטי:* ליד" in designer
         assert "*למה רלוונטי:* ליד" not in coder
+
+
+class TestFailedClassificationReachesTheUser:
+    """באג #25 — פוסט שהסיווג שלו נכשל מגיע לטלגרם לבדיקה ידנית, ולא נזרק.
+
+    run_cycle מסמן כל פוסט חדש כנראה לפני הסיווג. לפני התיקון, כישלון סיווג
+    חזר כ-relevant=False ונרשם רק ב-debug כ"לא רלוונטי", והפוסט לא נבדק שוב.
+    כאן המסווג ו-send_lead אמיתיים — רק OpenAI והרשת מזויפים — כי הבאג היה
+    בחיבור ביניהם: המסווג ידע שנכשל, run_cycle לא.
+    """
+
+    def _run(self, monkeypatch, posts, ai):
+        import asyncio as _asyncio
+        import main as _main
+        import scraper as _scraper
+        import classifier as _classifier
+        import notifier as _notifier
+
+        async def fake_scrape_all(*args, **kwargs):
+            return posts
+
+        fake_client = MagicMock()
+        fake_client.chat.completions.create.side_effect = ai
+        telegram = MagicMock(return_value=MagicMock(status_code=200))
+
+        monkeypatch.setattr(_scraper, "scrape_all", fake_scrape_all)
+        monkeypatch.setattr(_classifier, "client", fake_client)
+        monkeypatch.setattr(_classifier, "_active_model", None)
+        monkeypatch.setattr(_classifier, "_CLASSIFICATION_CRITERIA_DEFAULT", "פרומפט לטסט")
+        monkeypatch.setattr(_notifier.requests, "post", telegram)
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tok")
+        monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
+        monkeypatch.setattr(_main, "FB_EMAIL", "test@example.com")
+        monkeypatch.setattr(_main, "FB_PASSWORD", "pw")
+        _asyncio.run(_main.run_cycle())
+        return [c.kwargs["json"]["text"] for c in telegram.call_args_list]
+
+    def _post(self, pid, body):
+        return TestDecisionsUseBody()._post(pid, body, "יוסי לוי\nמעוניין")
+
+    def test_api_failure_sends_post_for_manual_review(self, tmp_db, monkeypatch):
+        import openai
+
+        def ai_down(**kwargs):
+            raise openai.APIStatusError(
+                message="server error", response=MagicMock(status_code=503, headers={}),
+                body={"error": {"message": "server error"}})
+
+        texts = self._run(monkeypatch, [self._post("p1", "מחפש שיפוצניק למטבח")], ai_down)
+
+        review = [t for t in texts if "לא סווג, לבדיקה ידנית" in t]
+        assert len(review) == 1
+        assert "מחפש שיפוצניק למטבח" in review[0]
+        assert "*למה לא סווג:* שגיאת API: 503" in review[0]
+        assert not any("ליד חדש" in t for t in texts)
+        # לא ליד מאושר — לא נשמר ב-sent_leads ולא נספר בסטטיסטיקה
+        assert database.get_stats()["sent"] == 0
+        # הפוסט כבר סומן כנראה — ולכן ההודעה הזו היא ההזדמנות היחידה לראות אותו
+        assert database.is_seen("p1")
+
+    def test_verdicts_and_failures_in_the_same_cycle(self, tmp_db, monkeypatch):
+        """בסבב אחד: ליד, הכרעה שלילית וכישלון — כל אחד מגיע ליעד שלו.
+        ה-AI המזויף עונה לפי תוכן הפוסט, כדי שהטסט ייכשל אם תוצאה מוצמדת
+        לפוסט הלא נכון (באג #9)."""
+        def ai(**kwargs):
+            user_msg = kwargs["messages"][-1]["content"]
+            if "--- פוסט" in user_msg:
+                return SimpleNamespace(choices=[SimpleNamespace(
+                    message=SimpleNamespace(content="לא JSON"), finish_reason="stop")])
+            if "שיפוצניק" in user_msg:
+                answer = '{"relevant": true, "reason": "מחפש בעל מקצוע"}'
+            elif "קבלן" in user_msg:
+                answer = '{"relevant": false, "reason": "פרסום עצמי"}'
+            else:
+                answer = "גם זה לא JSON"
+            return SimpleNamespace(choices=[SimpleNamespace(
+                message=SimpleNamespace(content=answer), finish_reason="stop")])
+
+        posts = [
+            self._post("p1", "מחפש שיפוצניק למטבח"),
+            self._post("p2", "אני קבלן שיפוצים עם ניסיון"),
+            self._post("p3", "מישהו מכיר חשמלאי טוב"),
+        ]
+        texts = self._run(monkeypatch, posts, ai)
+
+        leads = [t for t in texts if "ליד חדש" in t]
+        review = [t for t in texts if "לא סווג, לבדיקה ידנית" in t]
+        assert len(leads) == 1 and "מחפש שיפוצניק למטבח" in leads[0]
+        assert len(review) == 1 and "מישהו מכיר חשמלאי טוב" in review[0]
+        assert not any("אני קבלן שיפוצים" in t for t in texts)
+        assert database.get_stats()["sent"] == 1
+
+
+class TestUnclassifiedMessageTemplate:
+    """באג #25 — תבנית ההודעה לפוסט שלא סווג: אותה תבנית של ליד, עם כותרת
+    וסיבה אחרות, ובלי "ליד חם" — כי לא ידוע שזה ליד."""
+
+    @patch("notifier.requests.post")
+    @patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"})
+    def test_unclassified_template(self, mock_post):
+        mock_post.return_value = MagicMock(status_code=200)
+        from notifier import send_lead
+
+        ok = send_lead(group_name="קבוצה", content="מחפש שיפוצניק",
+                       post_url="https://m.facebook.com/groups/g/posts/1",
+                       reason="שגיאת API: 503 rate_limit", is_hot=True, unclassified=True)
+        text = mock_post.call_args.kwargs["json"]["text"]
+
+        assert ok is True
+        assert "*לא סווג, לבדיקה ידנית*" in text
+        assert "*למה לא סווג:* שגיאת API: 503 rate\\_limit" in text
+        assert "ליד חדש" not in text
+        assert "למה רלוונטי" not in text
+        assert "ליד חם" not in text
+        assert "מחפש שיפוצניק" in text
+
+    @patch("notifier.requests.post")
+    @patch.dict("os.environ", {"TELEGRAM_BOT_TOKEN": "tok", "TELEGRAM_CHAT_ID": "123"})
+    def test_lead_template_unchanged(self, mock_post):
+        mock_post.return_value = MagicMock(status_code=200)
+        from notifier import send_lead
+
+        send_lead(group_name="קבוצה", content="מחפש שיפוצניק",
+                  post_url="https://m.facebook.com/groups/g/posts/1",
+                  reason="מחפש בעל מקצוע", is_hot=True)
+        text = mock_post.call_args.kwargs["json"]["text"]
+
+        assert text.startswith("\U0001f6a8 ליד חם! \U0001f6a8\n\n\U0001f3af *ליד חדש*\n")
+        assert "*למה רלוונטי:* מחפש בעל מקצוע" in text
+        assert "לא סווג" not in text
 
 
 class TestTelegramTokenNotLeaked:

@@ -362,7 +362,14 @@ def _escape_markdown(text: str) -> str:
 
 def send_lead(group_name: str, content: str, post_url: str, reason: str,
               has_real_url: bool = True, also_in: list[str] | None = None,
-              is_hot: bool = False, author_url: str = ""):
+              is_hot: bool = False, author_url: str = "",
+              unclassified: bool = False):
+    """שולח הודעת ליד לטלגרם. מחזיר True אם נשלחה.
+
+    unclassified=True — פוסט שהסיווג שלו נכשל ולכן לא הוכרע (באג #25). אותה
+    תבנית, עם כותרת "לבדיקה ידנית" ו-reason שמסביר למה לא סווג. בלי שורת
+    "ליד חם", כי לא ידוע שזה ליד.
+    """
     if not _get_bot_token() or not _get_chat_id():
         log.error("חסרים משתני סביבה של טלגרם (TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)")
         return False
@@ -386,8 +393,15 @@ def send_lead(group_name: str, content: str, post_url: str, reason: str,
 
     # שורת ליד חם — מופיעה בראש ההודעה אם הפוסט מכיל מילה חמה
     hot_line = ""
-    if is_hot:
+    if is_hot and not unclassified:
         hot_line = "\U0001f6a8 ליד חם! \U0001f6a8\n\n"
+
+    if unclassified:
+        title_line = "\u26a0\ufe0f *לא סווג, לבדיקה ידנית*"
+        reason_line = f"\u2753 *למה לא סווג:* {_escape_markdown(reason)}"
+    else:
+        title_line = "\U0001f3af *ליד חדש*"
+        reason_line = f"\U0001f4a1 *למה רלוונטי:* {_escape_markdown(reason)}"
 
     # שורת פרופיל — מוצגת רק אם יש קישור לפרופיל המחבר
     profile_line = ""
@@ -397,10 +411,10 @@ def send_lead(group_name: str, content: str, post_url: str, reason: str,
 
     text = (
         f"{hot_line}"
-        f"\U0001f3af *ליד חדש*\n"
+        f"{title_line}\n"
         f"{group_line}\n\n"
         f"{short_content}\n\n"
-        f"\U0001f4a1 *למה רלוונטי:* {_escape_markdown(reason)}\n\n"
+        f"{reason_line}\n\n"
         f"\U0001f517 [{link_label}]({desktop_url})"
         f"{profile_line}"
     )

@@ -10,11 +10,46 @@ log = get_logger("Classifier")
 client = openai.OpenAI(api_key=os.environ.get("OPENAI_API_KEY", "sk-missing"))
 
 # ── רשימת מודלים לפי סדר עדיפות (auto-fallback כשמודל יוצא מתוקף) ──
+# gpt-4.1, gpt-4.1-mini ו-gpt-4o-mini נסגרים ב-14.1.2027, ו-gpt-6-luna הוא
+# המחליף ש-OpenAI ממליצה עליו לשלושתם. gpt-6.2-sol הוא הגיבוי.
+# מקור: https://developers.openai.com/api/docs/deprecations.md
 _MODEL_PRIORITY = [
-    "gpt-4.1",
-    "gpt-4.1-mini",
-    "gpt-4o-mini",
+    "gpt-6-luna",
+    "gpt-6.2-sol",
 ]
+
+# פרמטרים לבקשה, לכל מודל בנפרד. כל מודל ב-_MODEL_PRIORITY חייב כאן רשומה
+# מפורשת, גם ריקה ({}), והטסט test_every_priority_model_has_request_params אוכף.
+# reasoning_effort שייך למודל ולא לקריאה: מודל בלי reasoning (למשל gpt-4.1-mini
+# או gpt-4o-mini) דוחה אותו ב-400 "Unrecognized request argument supplied:
+# reasoning_effort" (נמדד מול ה-API, 12.2026). פרמטר גלובלי היה מפיל כל קריאה
+# אחרי מעבר למודל גיבוי כזה, וכל הפוסטים בסבב היו נפסלים.
+# הערכים הנתמכים (Chat Completions):
+#   gpt-6-luna — none, low, medium, high, xhigh, max.
+#     https://developers.openai.com/api/docs/models/gpt-6-luna.md
+#   gpt-6.2-sol — low, medium, high, xhigh. none נדחה ב-400.
+#     https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort
+# low ולא none ב-gpt-6-luna: ב-none פוסט גבולי קיבל הכרעות הפוכות בשלוש ריצות זהות.
+_MODEL_REQUEST_PARAMS: dict[str, dict] = {
+    "gpt-6-luna": {"reasoning_effort": "low"},
+    "gpt-6.2-sol": {"reasoning_effort": "low"},
+}
+
+# תקציב הניסיון החוזר כשתשובה נקטעה במגבלת max_completion_tokens. טוקני ה-reasoning
+# נספרים באותה מגבלה, ופוסט שנקטע פעם אחת ייקטע שוב באותו תקציב. המספר הוא ההמלצה
+# של OpenAI: "OpenAI recommends reserving at least 25,000 tokens for reasoning and
+# outputs when you start experimenting with these models."
+# מקור: https://developers.openai.com/api/docs/guides/reasoning.md ("Allocating space for reasoning")
+# התקציב הרגיל נשאר צר (1,024 / 2,500): העלות היא לפי מה שנוצר בפועל, אבל המגבלה
+# הצרה חוסמת ריצה שיצאה משליטה. התקציב הגדול נפתח רק לתשובה שבאמת צריכה אותו.
+_TRUNCATION_RETRY_MAX_TOKENS = 25_000
+
+
+class ClassificationIncomplete(Exception):
+    """התשובה נקטעה במגבלת הטוקנים גם אחרי הניסיון החוזר בתקציב הגדול.
+
+    זה כישלון ולא הכרעה: אסור לפרש תשובה קטועה כ"לא רלוונטי" (באג #25).
+    """
 
 # מודל פעיל — כל תהליך מתחיל מהראשון ברשימה. מעבר למודל גיבוי נשמר בזיכרון
 # בלבד ולא ב-DB: מודל גיבוי שמור היה גובר על שינוי מכוון של _MODEL_PRIORITY
@@ -27,7 +62,7 @@ def _get_active_model() -> str:
     global _active_model
     if _active_model is None:
         _active_model = _MODEL_PRIORITY[0]
-        log.info(f"מודל סיווג פעיל: {_active_model}")
+        log.info(f"מודל סיווג פעיל: {_active_model} {_MODEL_REQUEST_PARAMS.get(_active_model, {})}")
     return _active_model
 
 
@@ -48,7 +83,10 @@ def _rotate_model(failed_model: str) -> str | None:
         log.error("כל המודלים ברשימה נכשלו — אין fallback נוסף")
         return None
     _active_model = new_model
-    log.warning(f"מודל {failed_model} לא זמין — עובר ל-{new_model}")
+    log.warning(
+        f"מודל {failed_model} לא זמין — עובר ל-{new_model} "
+        f"{_MODEL_REQUEST_PARAMS.get(new_model, {})}"
+    )
     return new_model
 
 
@@ -98,22 +136,49 @@ def _build_batch_system_prompt() -> str:
 
 def _chat_completion(system: str, user: str, max_tokens: int,
                      call_type: str = "single") -> str:
-    """קריאת Chat Completion עם auto-fallback למודל הבא אם הנוכחי deprecated."""
+    """קריאת Chat Completion עם auto-fallback למודל הבא אם הנוכחי deprecated.
+
+    תשובה שנקטעה במגבלת הטוקנים נשלחת שוב, פעם אחת, עם
+    _TRUNCATION_RETRY_MAX_TOKENS. אם גם היא נקטעה — זורק ClassificationIncomplete.
+    """
     model = _get_active_model()
     tried: set[str] = set()
+    budget = max_tokens
     while True:
         try:
             response = client.chat.completions.create(
                 model=model,
-                max_completion_tokens=max_tokens,
+                max_completion_tokens=budget,
                 messages=[
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
                 ],
+                **_MODEL_REQUEST_PARAMS.get(model, {}),
             )
             # שמירת נתוני שימוש (טוקנים ועלות)
             _track_usage(response, model, call_type)
-            return (response.choices[0].message.content or "") if response.choices else ""
+            if not response.choices:
+                return ""
+            choice = response.choices[0]
+            if getattr(choice, "finish_reason", None) == "length":
+                # טוקני ה-reasoning נספרים בתוך max_completion_tokens, והמגבלה
+                # יכולה להיגמר לפני שנכתבה תשובה גלויה. תשובה ריקה או JSON קטוע
+                # אינם הכרעה, ולכן לא מחזירים אותם לקורא.
+                # מקור: https://developers.openai.com/api/docs/guides/token-counting.md
+                reasoning = _reasoning_tokens(response)
+                if budget < _TRUNCATION_RETRY_MAX_TOKENS:
+                    log.warning(
+                        f"תשובת {model} נקטעה במגבלת {budget} טוקנים "
+                        f"(reasoning: {reasoning}) — מנסה שוב עם "
+                        f"{_TRUNCATION_RETRY_MAX_TOKENS} ({call_type})"
+                    )
+                    budget = _TRUNCATION_RETRY_MAX_TOKENS
+                    continue
+                raise ClassificationIncomplete(
+                    f"תשובת {model} נקטעה במגבלת {budget} טוקנים גם בניסיון החוזר "
+                    f"(reasoning: {reasoning}, {call_type})"
+                )
+            return choice.message.content or ""
         except openai.APIError as e:
             if _is_model_deprecated_error(e):
                 tried.add(model)
@@ -125,8 +190,19 @@ def _chat_completion(system: str, user: str, max_tokens: int,
             raise  # שגיאה אחרת (rate limit, server error) — מעלים
 
 
+def _reasoning_tokens(response):
+    """כמה מטוקני הפלט היו reasoning. None אם ה-API לא דיווח."""
+    details = getattr(getattr(response, "usage", None), "completion_tokens_details", None)
+    return getattr(details, "reasoning_tokens", None)
+
+
 def _track_usage(response, model: str, call_type: str):
-    """שומר נתוני שימוש מתשובת API ל-DB."""
+    """שומר נתוני שימוש מתשובת API ל-DB.
+
+    completion_tokens כולל גם את טוקני ה-reasoning, שמחויבים כטוקני פלט —
+    לכן העלות לפי completion_tokens נכונה גם למודלים עם reasoning.
+    מקור: https://developers.openai.com/api/docs/guides/token-counting.md
+    """
     try:
         usage = getattr(response, "usage", None)
         if usage is None:
@@ -136,15 +212,41 @@ def _track_usage(response, model: str, call_type: str):
         total_tokens = getattr(usage, "total_tokens", 0) or 0
         from database import save_api_usage
         save_api_usage(model, prompt_tokens, completion_tokens, total_tokens, call_type)
-        log.debug(f"[USAGE] {model}: {prompt_tokens}+{completion_tokens}={total_tokens} tokens ({call_type})")
+        log.debug(
+            f"[USAGE] {model}: {prompt_tokens}+{completion_tokens}={total_tokens} tokens "
+            f"(reasoning: {_reasoning_tokens(response)}) ({call_type})"
+        )
     except Exception as e:
         log.warning(f"שגיאה בשמירת נתוני שימוש: {e}")
 
 
+# חסרים קריטריוני סיווג: מצב הגדרה ולא כישלון, ולכן "failed": False (ראו classify_post).
+_NO_CRITERIA_RESULT = {"relevant": False, "reason": "לא הוגדרו קריטריוני סיווג", "failed": False}
+
+
+def _failed_result(reason: str) -> dict:
+    """תוצאה של סיווג שנכשל — לא הכרעה.
+
+    "failed": True אומר לקורא שהמודל לא ענה, ולא שענה "לא". run_cycle שולח פוסט
+    כזה לטלגרם לבדיקה ידנית במקום לזרוק אותו: הפוסט כבר סומן כנראה לפני
+    הסיווג, ולכן "לא רלוונטי" כאן פירושו ליד שאובד לתמיד (באג #25).
+    "relevant" נשאר False, כדי שקורא שבודק רק אותו לעולם לא ישלח כישלון כליד.
+    """
+    return {"relevant": False, "reason": reason, "failed": True}
+
+
 def classify_post(content: str, group_name: str) -> dict:
+    """מסווג פוסט אחד. לא זורק.
+
+    תמיד מחזיר {"relevant", "reason", "failed"}, בכל מסלול. "failed": True —
+    הסיווג נכשל (שגיאת API, JSON שבור, תשובה ריקה או קטועה, הכרעה בלי
+    relevant בוליאני), והתוצאה אינה הכרעה.
+    חסרים קריטריוני סיווג — "failed": False: זה מצב הגדרה, לא תקלה, וסימון
+    כישלון היה שולח כל פוסט לטלגרם בכל סבב עד שהקריטריונים יוגדרו.
+    """
     if not _get_classification_criteria():
         log.error("לא הוגדרו קריטריוני סיווג (CLASSIFICATION_CRITERIA / פאנל) — מדלג על סיווג")
-        return {"relevant": False, "reason": "לא הוגדרו קריטריוני סיווג"}
+        return _NO_CRITERIA_RESULT.copy()
     try:
         log.debug(f"שולח לסיווג: {content[:80]}...")
         raw_text = _chat_completion(
@@ -158,21 +260,24 @@ def classify_post(content: str, group_name: str) -> dict:
 
         if not raw_text.strip():
             log.warning("API החזיר תשובה ריקה")
-            return {"relevant": False, "reason": "תשובה ריקה מ-API"}
+            return _failed_result("תשובה ריקה מ-API")
 
         result = _normalize_result(_parse_json_response(raw_text))
         log.debug(f"תוצאה: relevant={result.get('relevant')} reason={result.get('reason', '')}")
         return result
     except json.JSONDecodeError as e:
         log.error(f"שגיאה בפירוש JSON: {e} | תשובה: {raw_text[:300]}")
-        return {"relevant": False, "reason": "שגיאה בפירוש תשובה"}
+        return _failed_result("שגיאה בפירוש תשובה")
+    except ClassificationIncomplete as e:
+        log.error(f"הסיווג נכשל: {e}")
+        return _failed_result("התשובה נקטעה במגבלת הטוקנים")
     except openai.APIError as e:
         status = getattr(e, "status_code", "?")
         log.error(f"שגיאת API: {status} {e}")
-        return {"relevant": False, "reason": f"שגיאת API: {status}"}
+        return _failed_result(f"שגיאת API: {status}")
     except Exception as e:
-        log.error(f"שגיאה בסיווג: {e}", exc_info=True)
-        return {"relevant": False, "reason": "שגיאה בסיווג"}
+        log.error(f"שגיאה בסיווג: {type(e).__name__}: {e}", exc_info=True)
+        return _failed_result("שגיאה בסיווג")
 
 
 def _parse_json_response(raw_text: str):
@@ -184,7 +289,7 @@ def _parse_json_response(raw_text: str):
 
 
 def _normalize_result(result) -> dict:
-    """מבטיח שתוצאת סיווג היא dict ושה-reason שלה מחרוזת.
+    """מבטיח שתוצאת סיווג היא dict, ש-relevant שלה בוליאני ושה-reason שלה מחרוזת.
 
     כאן תשובת ה-AI נכנסת למערכת, ולכן זה המקום לאכוף את החוזה. ה-AI יכול
     להחזיר "reason": null או מספר. בלי הנרמול, None הגיע ל-_escape_markdown
@@ -193,12 +298,22 @@ def _normalize_result(result) -> dict:
 
     לא-dict (למשל null במערך) זורק TypeError — ואז הקורא נופל לנתיב השגיאה
     הקיים שלו: classify_batch עובר לסיווג בודד (באג #9), classify_post מחזיר
-    "שגיאה בסיווג". זו אותה התנהגות כמו לפני הפונקציה הזו.
+    תוצאה עם "failed": True.
+
+    relevant שאינו bool (חסר, null, "false" כמחרוזת, 1) זורק TypeError באותו
+    נתיב. בלי הבדיקה, הכרעה פגומה הייתה מסומנת "failed": False ועוקפת את
+    הבדיקה הידנית: relevant חסר נקרא כ"לא" (ליד אבוד), ו-"false" כמחרוזת
+    נקרא כ"כן" (מחרוזת לא ריקה היא truthy), כלומר ליד שגוי (באג #25).
     """
     if not isinstance(result, dict):
         raise TypeError(f"תוצאת סיווג אינה אובייקט: {type(result).__name__}")
+    if not isinstance(result.get("relevant"), bool):
+        raise TypeError(
+            f"relevant בתוצאת הסיווג אינו בוליאני: {type(result.get('relevant')).__name__}"
+        )
     reason = result.get("reason")
-    return {**result, "reason": "" if reason is None else str(reason)}
+    # "failed" נקבע כאן ולא מגיע מה-AI: מפתח כזה בתשובת המודל נדרס.
+    return {**result, "reason": "" if reason is None else str(reason), "failed": False}
 
 
 def classify_batch(posts: list[dict], batch_size: int = 5) -> list[dict]:
@@ -209,13 +324,14 @@ def classify_batch(posts: list[dict], batch_size: int = 5) -> list[dict]:
         batch_size: כמה פוסטים לשלוח בכל בקשה (ברירת מחדל: 5).
 
     Returns:
-        רשימה באותו סדר, כל איבר {'relevant': bool, 'reason': str}.
+        רשימה באותו סדר, כל איבר {'relevant': bool, 'reason': str, 'failed': bool}.
+        'failed': True — הסיווג של הפוסט נכשל גם בבאצ' וגם בסיווג הבודד (ראו classify_post).
     """
     if not posts:
         return []
     if not _get_classification_criteria():
         log.error("לא הוגדרו קריטריוני סיווג (CLASSIFICATION_CRITERIA / פאנל) — מדלג על סיווג")
-        return [{"relevant": False, "reason": "לא הוגדרו קריטריוני סיווג"} for _ in posts]
+        return [_NO_CRITERIA_RESULT.copy() for _ in posts]
 
     all_results: list[dict] = []
 
@@ -278,13 +394,17 @@ def classify_batch(posts: list[dict], batch_size: int = 5) -> list[dict]:
             log.error(f"שגיאה בפירוש JSON בבאצ': {e} — fallback לסיווג בודד")
             for post in batch:
                 all_results.append(classify_post(post["content"], post["group"]))
+        except ClassificationIncomplete as e:
+            log.error(f"{e} — fallback לסיווג בודד")
+            for post in batch:
+                all_results.append(classify_post(post["content"], post["group"]))
         except openai.APIError as e:
             status = getattr(e, "status_code", "?")
             log.error(f"שגיאת API בבאצ': {status} {e} — fallback לסיווג בודד")
             for post in batch:
                 all_results.append(classify_post(post["content"], post["group"]))
         except Exception as e:
-            log.error(f"שגיאה בסיווג באצ': {e} — fallback לסיווג בודד", exc_info=True)
+            log.error(f"שגיאה בסיווג באצ': {type(e).__name__}: {e} — fallback לסיווג בודד", exc_info=True)
             for post in batch:
                 all_results.append(classify_post(post["content"], post["group"]))
 

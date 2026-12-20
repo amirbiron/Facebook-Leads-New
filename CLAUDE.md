@@ -10,7 +10,7 @@
 |-------|--------|
 | `scraper.py` | גלישה בפייסבוק עם Playwright (אתר מובייל) |
 | `main.py` | אורקסטרציה, לולאת טלגרם, שעות שקטות, מצב חופשה |
-| `classifier.py` | סיווג פוסטים עם OpenAI gpt-4.1 — תומך סיווג באצ'ים (`classify_batch`) + auto-fallback למודל הבא |
+| `classifier.py` | סיווג פוסטים עם OpenAI gpt-6-luna — תומך סיווג באצ'ים (`classify_batch`) + auto-fallback למודל הבא |
 | `notifier.py` | שליחת הודעות טלגרם. כל קריאה ל-API של טלגרם עוברת ב-`telegram_request()` (באג #24) |
 | `database.py` | SQLite — seen_posts, sent_leads, groups, keywords, _config |
 | `logger.py` | לוגר |
@@ -232,6 +232,18 @@
   - **אומת מול טלגרם האמיתי, בקריאה בלבד**: `getMe` עם הטוקן החזיר 200; עם טוקן מזויף טלגרם החזיר 401 אמיתי, וההודעה שנרשמת היא `... for url: https://api.telegram.org/bot<TOKEN>/getMe` — בלי החלק הסודי, גם ב-traceback המלא.
   - **התיקון לא מוחק את מה שכבר נכתב.** אם בלוגים של Render יש שגיאות רשת או HTTP מול טלגרם מלפני התיקון, הטוקן כבר נחשף — להחליף אותו דרך BotFather ולעדכן את `TELEGRAM_BOT_TOKEN`.
 
+### 25. סיווג שנכשל נחשב "לא ליד", והפוסט אבד לתמיד
+**הבעיה:** `classify_post` החזיר `relevant=False` על כל כישלון: שגיאת API (429, 5xx), JSON שבור, תשובה ריקה, חריגה לא צפויה. `run_cycle` לא הבדיל בין "המודל אמר לא" לבין "המודל לא ענה", ורשם את שניהם ב-debug כ"לא רלוונטי". אבל `run_cycle` מסמן כל פוסט חדש כנראה **לפני** הסיווג (`mark_seen` על `new_posts`), ולכן פוסט שהסיווג שלו נכשל לא נבדק שוב לעולם. כל תקלה ב-OpenAI בזמן סבב איבדה בשקט את כל הלידים של אותו סבב. המעבר למודלי reasoning הוסיף טריגר: טוקני החשיבה נספרים בתוך `max_completion_tokens`, והמגבלה יכולה להיגמר לפני כל פלט גלוי. פוסט שנקטע פעם אחת ייקטע שוב באותו תקציב. (נמצא בסקירה של CodeRabbit על הקטיעה; הבדיקה מול הקוד הראתה שהבעיה רחבה יותר וקיימת מלפני כן.)
+**הכלל:**
+  - **כישלון סיווג הוא לא הכרעה.** כל נתיב כישלון ב-`classify_post` מחזיר `_failed_result(...)`, כלומר `{"relevant": False, "reason": ..., "failed": True}`. הכרעה אמיתית מקבלת `"failed": False` ב-`_normalize_result`, שגם דורס מפתח `failed` שהמודל אולי החזיר: הסימון נקבע אצלנו, לא אצל ה-AI. `relevant` נשאר `False` בכישלון, כדי שקורא שבודק רק אותו לעולם לא ישלח כישלון כליד.
+  - **`run_cycle` שולח פוסט שנכשל לטלגרם לבדיקה ידנית** (`send_lead(..., unclassified=True)`, כותרת "לא סווג, לבדיקה ידנית" וסיבת הכישלון), במקום לזרוק אותו. הבדיקה של `failed` באה **לפני** הבדיקה של `relevant`. החלטת מוצר: זו ההזדמנות היחידה לראות את הפוסט, כי הוא כבר סומן כנראה. המחיר הוא הרבה הודעות בבת אחת כש-OpenAI נופל, וזה מקובל.
+  - **פוסט שלא סווג לא נשמר ב-`sent_leads`** ולא מעדכן את `last_lead` של הקבוצה. הוא לא ליד מאושר, ושמירה הייתה סופרת אותו בסטטיסטיקת הלידים. כפילות שלו בסבב הבא נחסמת ממילא, כי הוא סומן כנראה.
+  - **חסרים קריטריוני סיווג — לא נחשב כישלון.** זה מצב הגדרה, לא תקלה. סימון כישלון היה שולח כל פוסט לטלגרם בכל סבב, למשל אצל לקוח חדש לפני שהוגדרו לו קריטריונים. התוצאה (`_NO_CRITERIA_RESULT`) נושאת `failed: False` במפורש, כך ש**כל** תוצאה של `classify_post` ו-`classify_batch`, בכל מסלול, נושאת את המפתח.
+  - **`relevant` חייב להיות `bool`.** ‏`_normalize_result` זורק `TypeError` כשהוא חסר, `null`, מחרוזת או מספר, וההכרעה הפגומה הולכת לנתיב השגיאה: בבאצ' מעבר לסיווג בודד, ובסיווג הבודד `failed: True`. בלי הבדיקה, הכרעה פגומה סומנה `failed: False` ועקפה את הבדיקה הידנית: `relevant` חסר נקרא כ"לא" (ליד אבוד), ו-`"false"` כמחרוזת נקרא כ"כן" (מחרוזת לא ריקה היא truthy).
+  - **קטיעה:** כשתשובה מסתיימת ב-`finish_reason == "length"`, ‏`_chat_completion` שולח אותה שוב, פעם אחת, עם `_TRUNCATION_RETRY_MAX_TOKENS` (25,000). זה המספר ש-OpenAI ממליצה לשמור ל-reasoning ולפלט (https://developers.openai.com/api/docs/guides/reasoning.md, "Allocating space for reasoning"). אם גם הניסיון הזה נקטע, נזרקת `ClassificationIncomplete`: בבאצ' היא מעבירה לסיווג בודד, ובסיווג הבודד היא הופכת ל-`failed`. **תשובה קטועה לעולם לא מוחזרת לקורא**, גם כשהיא נראית כמו JSON. התקציב הרגיל נשאר צר (1,024 / 2,500), כי העלות היא לפי מה שנוצר בפועל, אבל מגבלה צרה חוסמת ריצה שיצאה משליטה.
+  - **אומת מול ה-API האמיתי** (12.2026, ‏`gpt-6-luna` ו-`gpt-6.2-sol`): תקציב של 5 טוקנים החזיר `finish_reason="length"` עם `reasoning_tokens=5` ובלי פלט גלוי, הניסיון החוזר עם 25,000 התקבל והחזיר הכרעה נכונה, וקטיעה כפולה זרקה `ClassificationIncomplete`. כל ניסיון נרשם ב-`api_usage` בנפרד, כך שגם העלות של ניסיון שנקטע נספרת.
+  - **דיאגנוסטיקה:** `N פוסטים לא סווגו ונשלחו לטלגרם לבדיקה ידנית` (WARNING, פעם בסבב), ‏`נקטעה במגבלת N טוקנים ... מנסה שוב` (WARNING), ‏`הסיווג נכשל: ...` (ERROR).
+
 ## דפוסים כלליים — הועתקו מ-amir-bug-patterns
 
 > **מקור:** המסמך "דפוסי באגים" (Mdocs, פרויקט "לקריאה"), שמרכז את הסעיפים "להעתקה ל-CLAUDE.md" מריפו amir-bug-patterns. הועתקו רק דפוסים שיש להם משטח בריפו הזה: פאנל Flask שמגיש HTML ונקשר ל-`0.0.0.0`, SQLite, asyncio ו-threads, OpenAI / Playwright / requests, וטלגרם עם טוקן בתוך ה-URL. הטקסט מועתק כלשונו. מספרי ה-K וה-U זהים למקור, ובשאר הסעיפים המספר בסוגריים הוא מספר הפריט במקור. מה שלא הועתק, ולמה — בסוף הסעיף. כשנוסף לריפו משטח חדש (CSP, cookies, `asyncio.gather` וכו') — להעתיק גם את הדפוס המתאים.
@@ -308,14 +320,17 @@
 - **חילוץ URL** — 7 אסטרטגיות (סלקטורים ישירים → סריקת לינקים → timestamp → data-attributes → element ID → DOM climbing → page-level scan). Fallback ל-URL קבוצה אם הכל נכשל. **שים לב:** `m.facebook.com` לא תמיד מכיל לינקים לפוסטים בודדים — ה-fallback הוא התנהגות צפויה, לא באג (ראו באג #11).
 
 ## סיווג (classifier.py)
-- משתמש ב-OpenAI Chat Completions API (מודל `gpt-4.1`, גיבוי: `gpt-4.1-mini`, `gpt-4o-mini`). משתנה סביבה: `OPENAI_API_KEY`.
+- משתמש ב-OpenAI Chat Completions API (מודל `gpt-6-luna`, גיבוי: `gpt-6.2-sol`, שניהם עם `reasoning_effort="low"`). משתנה סביבה: `OPENAI_API_KEY`. מודלי ה-4 (`gpt-4.1`, `gpt-4.1-mini`, `gpt-4o-mini`) נסגרים ב-14.1.2027, ו-`gpt-6-luna` הוא המחליף ש-OpenAI ממליצה עליו לשלושתם (https://developers.openai.com/api/docs/deprecations.md).
 - **מודל חדש ב-`_MODEL_PRIORITY` מחייב מחיר ב-`_MODEL_COSTS`** (`database.py`) — אחרת הוא מתומחר לפי ברירת המחדל ו-`/developer_usage` מציג עלות שגויה. `test_every_priority_model_has_explicit_cost` אוכף את זה.
 - `classify_post()` — סיווג פוסט בודד (fallback).
 - `classify_batch()` — סיווג מספר פוסטים בבקשה אחת (ברירת מחדל: 5 לבאצ'). מקבל את גוף הפוסט בלי התגובות (`body`) במפתח `content` (באג #23).
 - `_chat_completion()` — פונקציית עזר לקריאת API עם auto-fallback למודל הבא אם הנוכחי deprecated (404/410).
 - `_MODEL_PRIORITY` — רשימת מודלים לפי סדר עדיפות. כשמודל נכשל, עובר אוטומטית לבא — בזיכרון בלבד, לא ב-DB (ראו באג #21).
+- **`_MODEL_REQUEST_PARAMS` — פרמטרים לבקשה לכל מודל בנפרד, ולא לקריאה כולה.** כל מודל ב-`_MODEL_PRIORITY` חייב בו רשומה מפורשת, גם ריקה (`{}`), ו-`test_every_priority_model_has_request_params` אוכף. הסיבה: מודל בלי reasoning (`gpt-4.1-mini`, `gpt-4o-mini`) דוחה `reasoning_effort` ב-400 `Unrecognized request argument supplied: reasoning_effort` (נמדד מול ה-API). פרמטר גלובלי היה מפיל כל סיווג אחרי מעבר לגיבוי כזה, וכל הלידים בסבב היו נפסלים. הערכים הנתמכים שונים ממודל למודל: ב-`gpt-6.2-sol` הערך `none` נדחה ב-400, וב-`gpt-6-luna` הוא מותר.
+- **טוקני ה-reasoning נספרים בתוך `max_completion_tokens`** ומחויבים כטוקני פלט, ולכן הם כבר בתוך `completion_tokens` ו-`_estimate_cost` נכון בלי שינוי (https://developers.openai.com/api/docs/guides/token-counting.md). המגבלה יכולה להיגמר לפני כל פלט גלוי, ואז הקורא רואה רק תשובה ריקה או JSON קטוע. `_chat_completion` מנסה במקרה כזה פעם אחת שוב בתקציב גדול, ואם גם זה נקטע, הסיווג מסומן כנכשל (באג #25). נמדד ב-12.2026 עם `low`, על באצ' של 5 פוסטים באורך המקסימלי (1,000 תווים): ב-`gpt-6-luna` עד 488 טוקני פלט (מתוכם עד 308 reasoning), וב-`gpt-6.2-sol` עד 213 (0 reasoning), מול מגבלה של 2,500. לפוסט בודד ב-`gpt-6-luna`: עד 132 מול 1,024. אם האזהרה `נקטעה במגבלת` מופיעה בלוג לעיתים קרובות, להגדיל את המגבלה הרגילה או להוריד את רמת המאמץ.
 - פונקציית עזר `_parse_json_response()` — חילוץ JSON כולל unwrap של markdown. **חייבים להשתמש בה בכל פירוש תשובה מ-API** (לא לשכפל את הלוגיקה).
-- fallback חכם: אם באצ' נכשל (שגיאת API, JSON לא תקין, אורך שגוי, אלמנט null) — נופל לסיווג בודד פוסט-פוסט.
+- fallback חכם: אם באצ' נכשל (שגיאת API, JSON לא תקין, אורך שגוי, אלמנט null, תשובה קטועה) — נופל לסיווג בודד פוסט-פוסט.
+- **כישלון סיווג ≠ "לא רלוונטי"**: כל תוצאה נושאת `failed`, בכל מסלול (גם כשחסרים קריטריונים, ושם הוא `False`). ‏`failed=True` פירושו שהמודל לא הכריע, ו-`run_cycle` שולח את הפוסט לבדיקה ידנית (באג #25).
 - **פרומפט סיווג**: `_CLASSIFICATION_CRITERIA_DEFAULT` נטען מ-env var `CLASSIFICATION_CRITERIA`. המשתמש יכול להגדיר פרומפט מותאם דרך הפאנל (נשמר ב-DB כ-`classification_criteria`, עדיפות על env). אם שניהם ריקים — הבוט לא יסווג.
 
 ## מאזין וואטסאפ (`whatsapp-listener/`)
@@ -379,7 +394,7 @@
 python -m pytest tests.py -v
 cd whatsapp-listener && npm test   # מאזין הוואטסאפ — ראו הסעיף שלו
 ```
-555 טסטים ב-`tests.py` מכסים:
+582 טסטים ב-`tests.py` מכסים:
 - `passes_keyword_filter()` — סינון לפי מילות מפתח (כולל רשימה ריקה)
 - `is_blocked()` — חסימת מילים אסורות
 - `extract_post_id()` — חילוץ ID מ-URLs בפורמטים שונים
@@ -388,6 +403,8 @@ cd whatsapp-listener && npm test   # מאזין הוואטסאפ — ראו הס
 - `classify_post()` — סיווג בודד (עם מוקים)
 - `classify_batch()` — סיווג באצ'ים (חלוקה, fallback, null elements, markdown, `reason` לא-מחרוזת מנורמל — באג #23)
 - `_get_active_model()` / `_rotate_model()` — בחירת מודל, מעבר לגיבוי בזיכרון בלבד, התעלמות מ-`openai_model` ישן ב-DB (באג #21)
+- `_MODEL_REQUEST_PARAMS` — כל מודל נשלח עם הפרמטרים שלו בלבד, גם אחרי מעבר לגיבוי
+- `TestClassificationFailureIsNotAVerdict` / `TestFailedClassificationReachesTheUser` — כל נתיב כישלון מסומן `failed`, קטיעה נשלחת שוב בתקציב גדול, ו-`run_cycle` שולח פוסט שנכשל לבדיקה ידנית בלי לשמור אותו כליד (באג #25)
 - Groups CRUD — הוספה, מחיקה, נרמול URLs, fallback ל-None
 - Keywords CRUD — הוספה, מחיקה, הפרדת סוגים, fallback ל-defaults
 - `reload_keywords()` — טעינה מ-DB עם fallback
