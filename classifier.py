@@ -11,11 +11,11 @@ client = openai.OpenAI(api_key=os.environ.get("OPENAI_API_KEY", "sk-missing"))
 
 # ── רשימת מודלים לפי סדר עדיפות (auto-fallback כשמודל יוצא מתוקף) ──
 # gpt-4.1, gpt-4.1-mini ו-gpt-4o-mini נסגרים ב-14.1.2027, ו-gpt-6-luna הוא
-# המחליף ש-OpenAI ממליצה עליו לשלושתם.
+# המחליף ש-OpenAI ממליצה עליו לשלושתם. gpt-6.2-sol הוא הגיבוי.
 # מקור: https://developers.openai.com/api/docs/deprecations.md
 _MODEL_PRIORITY = [
-    "gpt-6.2-sol",
     "gpt-6-luna",
+    "gpt-6.2-sol",
 ]
 
 # פרמטרים לבקשה, לכל מודל בנפרד. כל מודל ב-_MODEL_PRIORITY חייב כאן רשומה
@@ -25,14 +25,14 @@ _MODEL_PRIORITY = [
 # reasoning_effort" (נמדד מול ה-API, 12.2026). פרמטר גלובלי היה מפיל כל קריאה
 # אחרי מעבר למודל גיבוי כזה, וכל הפוסטים בסבב היו נפסלים.
 # הערכים הנתמכים (Chat Completions):
-#   gpt-6.2-sol — low, medium, high, xhigh. none נדחה ב-400.
-#     https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort
 #   gpt-6-luna — none, low, medium, high, xhigh, max.
 #     https://developers.openai.com/api/docs/models/gpt-6-luna.md
-# low ולא none בגיבוי: ב-none פוסט גבולי קיבל הכרעות הפוכות בשלוש ריצות זהות.
+#   gpt-6.2-sol — low, medium, high, xhigh. none נדחה ב-400.
+#     https://developers.openai.com/api/docs/guides/reasoning#reasoning-effort
+# low ולא none ב-gpt-6-luna: ב-none פוסט גבולי קיבל הכרעות הפוכות בשלוש ריצות זהות.
 _MODEL_REQUEST_PARAMS: dict[str, dict] = {
-    "gpt-6.2-sol": {"reasoning_effort": "low"},
     "gpt-6-luna": {"reasoning_effort": "low"},
+    "gpt-6.2-sol": {"reasoning_effort": "low"},
 }
 
 # מודל פעיל — כל תהליך מתחיל מהראשון ברשימה. מעבר למודל גיבוי נשמר בזיכרון

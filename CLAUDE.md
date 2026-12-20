@@ -10,7 +10,7 @@
 |-------|--------|
 | `scraper.py` | גלישה בפייסבוק עם Playwright (אתר מובייל) |
 | `main.py` | אורקסטרציה, לולאת טלגרם, שעות שקטות, מצב חופשה |
-| `classifier.py` | סיווג פוסטים עם OpenAI gpt-6.2-sol — תומך סיווג באצ'ים (`classify_batch`) + auto-fallback למודל הבא |
+| `classifier.py` | סיווג פוסטים עם OpenAI gpt-6-luna — תומך סיווג באצ'ים (`classify_batch`) + auto-fallback למודל הבא |
 | `notifier.py` | שליחת הודעות טלגרם. כל קריאה ל-API של טלגרם עוברת ב-`telegram_request()` (באג #24) |
 | `database.py` | SQLite — seen_posts, sent_leads, groups, keywords, _config |
 | `logger.py` | לוגר |
@@ -308,14 +308,14 @@
 - **חילוץ URL** — 7 אסטרטגיות (סלקטורים ישירים → סריקת לינקים → timestamp → data-attributes → element ID → DOM climbing → page-level scan). Fallback ל-URL קבוצה אם הכל נכשל. **שים לב:** `m.facebook.com` לא תמיד מכיל לינקים לפוסטים בודדים — ה-fallback הוא התנהגות צפויה, לא באג (ראו באג #11).
 
 ## סיווג (classifier.py)
-- משתמש ב-OpenAI Chat Completions API (מודל `gpt-6.2-sol`, גיבוי: `gpt-6-luna`, שניהם עם `reasoning_effort="low"`). משתנה סביבה: `OPENAI_API_KEY`. מודלי ה-4 (`gpt-4.1`, `gpt-4.1-mini`, `gpt-4o-mini`) נסגרים ב-14.1.2027, ו-`gpt-6-luna` הוא המחליף ש-OpenAI ממליצה עליו לשלושתם (https://developers.openai.com/api/docs/deprecations.md).
+- משתמש ב-OpenAI Chat Completions API (מודל `gpt-6-luna`, גיבוי: `gpt-6.2-sol`, שניהם עם `reasoning_effort="low"`). משתנה סביבה: `OPENAI_API_KEY`. מודלי ה-4 (`gpt-4.1`, `gpt-4.1-mini`, `gpt-4o-mini`) נסגרים ב-14.1.2027, ו-`gpt-6-luna` הוא המחליף ש-OpenAI ממליצה עליו לשלושתם (https://developers.openai.com/api/docs/deprecations.md).
 - **מודל חדש ב-`_MODEL_PRIORITY` מחייב מחיר ב-`_MODEL_COSTS`** (`database.py`) — אחרת הוא מתומחר לפי ברירת המחדל ו-`/developer_usage` מציג עלות שגויה. `test_every_priority_model_has_explicit_cost` אוכף את זה.
 - `classify_post()` — סיווג פוסט בודד (fallback).
 - `classify_batch()` — סיווג מספר פוסטים בבקשה אחת (ברירת מחדל: 5 לבאצ'). מקבל את גוף הפוסט בלי התגובות (`body`) במפתח `content` (באג #23).
 - `_chat_completion()` — פונקציית עזר לקריאת API עם auto-fallback למודל הבא אם הנוכחי deprecated (404/410).
 - `_MODEL_PRIORITY` — רשימת מודלים לפי סדר עדיפות. כשמודל נכשל, עובר אוטומטית לבא — בזיכרון בלבד, לא ב-DB (ראו באג #21).
 - **`_MODEL_REQUEST_PARAMS` — פרמטרים לבקשה לכל מודל בנפרד, ולא לקריאה כולה.** כל מודל ב-`_MODEL_PRIORITY` חייב בו רשומה מפורשת, גם ריקה (`{}`), ו-`test_every_priority_model_has_request_params` אוכף. הסיבה: מודל בלי reasoning (`gpt-4.1-mini`, `gpt-4o-mini`) דוחה `reasoning_effort` ב-400 `Unrecognized request argument supplied: reasoning_effort` (נמדד מול ה-API). פרמטר גלובלי היה מפיל כל סיווג אחרי מעבר לגיבוי כזה, וכל הלידים בסבב היו נפסלים. הערכים הנתמכים שונים ממודל למודל: ב-`gpt-6.2-sol` הערך `none` נדחה ב-400, וב-`gpt-6-luna` הוא מותר.
-- **טוקני ה-reasoning נספרים בתוך `max_completion_tokens`** ומחויבים כטוקני פלט, ולכן הם כבר בתוך `completion_tokens` ו-`_estimate_cost` נכון בלי שינוי (https://developers.openai.com/api/docs/guides/token-counting.md). המגבלה יכולה להיגמר לפני כל פלט גלוי, ואז הקורא רואה רק תשובה ריקה או JSON קטוע. `_chat_completion` רושם על זה WARNING (`נקטעה במגבלת N טוקנים`, עם מספר טוקני ה-reasoning), כדי שהלוג לא יאשים את ה-API. נמדד ב-12.2026 עם `low`: 0 טוקני reasoning, ובערך 180 טוקני פלט לבאצ' של 5 פוסטים ארוכים, מול מגבלה של 2,500. אם האזהרה מופיעה בלוג, להגדיל את המגבלה או להוריד את רמת המאמץ.
+- **טוקני ה-reasoning נספרים בתוך `max_completion_tokens`** ומחויבים כטוקני פלט, ולכן הם כבר בתוך `completion_tokens` ו-`_estimate_cost` נכון בלי שינוי (https://developers.openai.com/api/docs/guides/token-counting.md). המגבלה יכולה להיגמר לפני כל פלט גלוי, ואז הקורא רואה רק תשובה ריקה או JSON קטוע. `_chat_completion` רושם על זה WARNING (`נקטעה במגבלת N טוקנים`, עם מספר טוקני ה-reasoning), כדי שהלוג לא יאשים את ה-API. נמדד ב-12.2026 עם `low`, על באצ' של 5 פוסטים באורך המקסימלי (1,000 תווים): ב-`gpt-6-luna` עד 488 טוקני פלט (מתוכם עד 308 reasoning), וב-`gpt-6.2-sol` עד 213 (0 reasoning), מול מגבלה של 2,500. לפוסט בודד ב-`gpt-6-luna`: עד 132 מול 1,024. אם האזהרה מופיעה בלוג, להגדיל את המגבלה או להוריד את רמת המאמץ.
 - פונקציית עזר `_parse_json_response()` — חילוץ JSON כולל unwrap של markdown. **חייבים להשתמש בה בכל פירוש תשובה מ-API** (לא לשכפל את הלוגיקה).
 - fallback חכם: אם באצ' נכשל (שגיאת API, JSON לא תקין, אורך שגוי, אלמנט null) — נופל לסיווג בודד פוסט-פוסט.
 - **פרומפט סיווג**: `_CLASSIFICATION_CRITERIA_DEFAULT` נטען מ-env var `CLASSIFICATION_CRITERIA`. המשתמש יכול להגדיר פרומפט מותאם דרך הפאנל (נשמר ב-DB כ-`classification_criteria`, עדיפות על env). אם שניהם ריקים — הבוט לא יסווג.

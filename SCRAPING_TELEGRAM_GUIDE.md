@@ -450,15 +450,15 @@ def cross_group_dedup(all_posts: list[dict]) -> list[dict]:
 import openai
 
 # רשימת מודלים לפי סדר עדיפות — auto-fallback כשמודל deprecated
-MODEL_PRIORITY = ["gpt-6.2-sol", "gpt-6-luna"]
+MODEL_PRIORITY = ["gpt-6-luna", "gpt-6.2-sol"]
 active_model = MODEL_PRIORITY[0]
 
 # פרמטרים לכל מודל בנפרד, ולא לכל הקריאות: מודל בלי reasoning דוחה
 # reasoning_effort ב-400, ופרמטר גלובלי מפיל כל סיווג אחרי מעבר לגיבוי כזה.
 # בקריאה: client.chat.completions.create(model=m, ..., **MODEL_PARAMS.get(m, {}))
 MODEL_PARAMS = {
-    "gpt-6.2-sol": {"reasoning_effort": "low"},
     "gpt-6-luna": {"reasoning_effort": "low"},
+    "gpt-6.2-sol": {"reasoning_effort": "low"},
 }
 
 def classify_batch(items: list[dict], batch_size=5) -> list[dict]:

@@ -1645,13 +1645,13 @@ class TestModelFallback:
         next_m = classifier._rotate_model(classifier._MODEL_PRIORITY[0])
         assert next_m == classifier._MODEL_PRIORITY[1]
 
-    def test_primary_is_sol_and_falls_back_to_luna(self):
-        """המודל הראשי הוא gpt-6.2-sol, והגיבוי gpt-6-luna — החלטת מוצר.
+    def test_primary_is_luna_and_falls_back_to_sol(self):
+        """המודל הראשי הוא gpt-6-luna, והגיבוי gpt-6.2-sol — החלטת מוצר.
         gpt-6-luna הוא המחליף ש-OpenAI ממליצה עליו לשלושת מודלי ה-4 שנסגרים."""
         import classifier
 
-        assert classifier._MODEL_PRIORITY[0] == "gpt-6.2-sol"
-        assert classifier._rotate_model("gpt-6.2-sol") == "gpt-6-luna"
+        assert classifier._MODEL_PRIORITY[0] == "gpt-6-luna"
+        assert classifier._rotate_model("gpt-6-luna") == "gpt-6.2-sol"
 
     def test_rotate_model_last_wraps_around(self):
         """כשהמודל האחרון ברשימה נכשל, עוטף מסביב לראשון."""
@@ -1712,7 +1712,7 @@ class TestModelFallback:
     def test_every_priority_model_has_request_params(self):
         """כל מודל ב-_MODEL_PRIORITY חייב רשומה מפורשת ב-_MODEL_REQUEST_PARAMS, גם ריקה.
         מודל שנוסף לרשימה בלי החלטה על הפרמטרים שלו נשלח בשקט עם ברירת המחדל של
-        OpenAI — ב-gpt-6.2-sol זה medium, כלומר יותר reasoning ויותר עלות."""
+        OpenAI — ב-gpt-6-luna וב-gpt-6.2-sol זה medium, כלומר יותר reasoning ויותר עלות."""
         import classifier
 
         missing = [m for m in classifier._MODEL_PRIORITY
@@ -1729,7 +1729,7 @@ class TestModelFallback:
         )
         classifier.classify_post("מחפש שיפוצניק", "קבוצה")
         kwargs = mock_client.chat.completions.create.call_args.kwargs
-        assert kwargs["model"] == "gpt-6.2-sol"
+        assert kwargs["model"] == "gpt-6-luna"
         assert kwargs["reasoning_effort"] == "low"
 
     @patch("classifier.client")
